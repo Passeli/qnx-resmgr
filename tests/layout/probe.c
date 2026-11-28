@@ -1,0 +1,55 @@
+/* Prints the sizes, offsets and constants of the QNX resource-manager API
+ * that the Rust declarations in src/sys.rs depend on, one "name value" pair a
+ * line. Build it with the SDP's qcc for the target and run it there; the
+ * layout test compares its output with the values the Rust side states. */
+#include <stddef.h>
+#include <stdio.h>
+#include <sys/iofunc.h>
+#include <sys/dispatch.h>
+#include <sys/resmgr.h>
+#include <sys/iomsg.h>
+#include <sys/stat.h>
+
+#define SIZE(t)       printf("size %s %zu\n", #t, sizeof(t))
+#define ALIGN(t)      printf("align %s %zu\n", #t, _Alignof(t))
+#define OFF(t, f)     printf("offset %s.%s %zu\n", #t, #f, offsetof(t, f))
+#define CONST(c)      printf("const %s %lld\n", #c, (long long)(c))
+
+int main(void) {
+    SIZE(resmgr_attr_t);          ALIGN(resmgr_attr_t);
+    OFF(resmgr_attr_t, nparts_max);
+    OFF(resmgr_attr_t, msg_max_size);
+
+    SIZE(resmgr_connect_funcs_t); ALIGN(resmgr_connect_funcs_t);
+    SIZE(resmgr_io_funcs_t);      ALIGN(resmgr_io_funcs_t);
+    OFF(resmgr_io_funcs_t, read);
+    OFF(resmgr_io_funcs_t, write);
+
+    SIZE(iofunc_attr_t);          ALIGN(iofunc_attr_t);
+    OFF(iofunc_attr_t, nbytes);
+    SIZE(iofunc_ocb_t);           ALIGN(iofunc_ocb_t);
+    OFF(iofunc_ocb_t, offset);
+
+    SIZE(resmgr_context_t);       ALIGN(resmgr_context_t);
+    OFF(resmgr_context_t, rcvid);
+    OFF(resmgr_context_t, status);
+    OFF(resmgr_context_t, iov);
+
+    SIZE(iov_t);
+    OFF(iov_t, iov_base);
+    OFF(iov_t, iov_len);
+
+    SIZE(io_read_t);
+    OFF(struct _io_read, type);
+    OFF(struct _io_read, nbytes);
+    OFF(struct _io_read, xtype);
+
+    CONST(_FTYPE_ANY);
+    CONST(S_IFNAM);
+    CONST(_IO_XTYPE_MASK);
+    CONST(_IO_XTYPE_NONE);
+    CONST(_RESMGR_CONNECT_NFUNCS);
+    CONST(_RESMGR_IO_NFUNCS);
+    CONST(_RESMGR_DEFAULT);
+    return 0;
+}
