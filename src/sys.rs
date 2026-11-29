@@ -31,6 +31,13 @@ pub const IO_FUNCS_READ: usize = 8; // function pointer
 pub const IO_FUNCS_WRITE: usize = 16; // function pointer
 pub const IO_FUNCS_CLOSE_OCB: usize = 24; // function pointer
 pub const IO_FUNCS_NOTIFY: usize = 40; // function pointer
+pub const IO_FUNCS_DEVCTL: usize = 48; // function pointer
+pub const IO_DEVCTL_DCMD: usize = 4; // int32
+pub const IO_DEVCTL_NBYTES: usize = 8; // uint32
+pub const IO_DEVCTL_HEADER: usize = 16; // sizeof(io_devctl_t): the data follows it
+/// `struct _io_devctl_reply`: zero, ret_val, nbytes, zero2; the data follows it.
+pub const IO_DEVCTL_REPLY_HEADER: usize = 16;
+pub const IO_DEVCTL_REPLY_NBYTES: usize = 8; // uint32
 pub const IOFUNC_ATTR_NBYTES: usize = 56; // off_t
 pub const IOFUNC_OCB_ATTR: usize = 0; // iofunc_attr_t *
 pub const IOFUNC_OCB_OFFSET: usize = 16; // off_t
@@ -51,6 +58,10 @@ pub const EOK: c_int = 0;
 pub const EIO: c_int = 5;
 pub const EINVAL: c_int = 22;
 pub const EAGAIN: c_int = 11;
+pub const ENOTTY: c_int = 25;
+pub const EOVERFLOW: c_int = 79;
+/// What `iofunc_devctl_default` returns for a command it does not know.
+pub const RESMGR_DEFAULT: c_int = c_int::MIN + 1;
 pub const EFBIG: c_int = 27;
 pub const IOFUNC_NOTIFY_INPUT: c_int = 0;
 pub const NOTIFY_COND_INPUT: c_int = 0x1000_0000;
@@ -231,6 +242,7 @@ unsafe extern "C" {
     pub fn resmgr_msgget(ctp: Ctp, msg: *mut c_void, size: usize, offset: usize) -> isize;
     pub fn iofunc_close_ocb_default(ctp: Ctp, reserved: *mut c_void, ocb: *mut c_void) -> c_int;
     pub fn resmgr_msgwrite(ctp: Ctp, msg: *const c_void, size: usize, offset: usize) -> isize;
+    pub fn iofunc_devctl_default(ctp: Ctp, msg: *mut c_void, ocb: *mut c_void) -> c_int;
     pub fn iofunc_notify(ctp: Ctp, msg: *mut c_void, nop: *mut IofuncNotify, trig: c_int, notifycnts: *const c_int, armed: *mut c_int) -> c_int;
     pub fn iofunc_notify_trigger(nop: *mut IofuncNotify, cnt: c_int, index: c_int);
     pub fn iofunc_notify_remove(ctp: Ctp, nop: *mut IofuncNotify);

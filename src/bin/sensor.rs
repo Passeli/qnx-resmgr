@@ -14,6 +14,9 @@
 //! in `poll` or `select` wakes on each new one, and `<path>-stats` gives the
 //! sampler's deadline record: `period_us`, `ticks`, `missed`, `late_min_us`,
 //! `late_max_us`, `late_mean_us`.
+//!
+//! The same path answers the devctl commands of [`qnx_resmgr::proto`]: the
+//! reading as a structure, the offset, and (sampled) the deadline record.
 
 #[cfg(target_os = "qnx")]
 use qnx_resmgr::content::Resource;
@@ -33,11 +36,18 @@ fn apply(offset: &mut i32, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// The offset `DCMD_SENSOR_SET_OFFSET` carries, or InvalidInput.
+#[cfg(target_os = "qnx")]
+fn offset_of(input: &[u8]) -> io::Result<i32> {
+    qnx_resmgr::proto::decode_offset(input).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
 /// Reads the device when a client reads.
 #[cfg(target_os = "qnx")]
 struct OnRead {
     sensor: Sensor,
     offset: i32,
+    reads: u64,
 }
 
 #[cfg(target_os = "qnx")]
@@ -50,6 +60,21 @@ impl Resource for OnRead {
     }
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
         apply(&mut self.offset, data)
+    }
+    fn devctl(&mut self, dcmd: i32, input: &[u8]) -> io::Result<Vec<u8>> {
+        use qnx_resmgr::proto::{self, Reading};
+        match dcmd {
+            proto::DCMD_SENSOR_READING => {
+                let mc = self.sensor.millicelsius()?;
+                self.reads += 1;
+                Ok(Reading { millicelsius: mc.saturating_add(self.offset), offset_mc: self.offset, sequence: self.reads }.encode())
+            }
+            proto::DCMD_SENSOR_SET_OFFSET => {
+                self.offset = offset_of(input)?;
+                Ok(Vec::new())
+            }
+            _ => Err(io::Error::from(io::ErrorKind::Unsupported)),
+        }
     }
 }
 
@@ -124,7 +149,7 @@ fn serve(path: &str, sensor: Sensor, rate: Option<u32>) {
     let run = || -> io::Result<std::convert::Infallible> {
         let mut server = qnx_resmgr::server::Server::new()?;
         match rate {
-            None => server.attach(path, OnRead { sensor, offset: 0 })?,
+            None => server.attach(path, OnRead { sensor, offset: 0, reads: 0 })?,
             Some(hz) => sampled::attach(&mut server, path, sensor, hz)?,
         }
         eprintln!("sensor: serving {path}{}", rate.map(|hz| format!(" at {hz} Hz")).unwrap_or_default());
@@ -138,9 +163,10 @@ fn serve(path: &str, sensor: Sensor, rate: Option<u32>) {
 
 #[cfg(target_os = "qnx")]
 mod sampled {
-    use super::{Sensor, apply};
+    use super::{Sensor, apply, offset_of};
     use qnx_resmgr::content::Resource;
     use qnx_resmgr::pace::DeadlineStats;
+    use qnx_resmgr::proto::{self, Reading};
     use qnx_resmgr::sensor;
     use qnx_resmgr::server::Server;
     use std::cell::RefCell;
@@ -153,26 +179,47 @@ mod sampled {
     #[derive(Default)]
     struct Shared {
         latest: Option<Result<i32, String>>,
+        /// The tick that took `latest`.
+        sequence: u64,
         offset: i32,
         stats: DeadlineStats,
+    }
+
+    impl Shared {
+        fn latest(&self) -> io::Result<i32> {
+            match &self.latest {
+                None => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Some(Ok(mc)) => Ok(mc.saturating_add(self.offset)),
+                Some(Err(e)) => Err(io::Error::other(e.clone())),
+            }
+        }
     }
 
     struct Latest(Rc<RefCell<Shared>>);
 
     impl Resource for Latest {
         fn content(&mut self) -> io::Result<Vec<u8>> {
-            let s = self.0.borrow();
-            match &s.latest {
-                None => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-                Some(Ok(mc)) => Ok(sensor::reading_line(mc.saturating_add(s.offset)).into_bytes()),
-                Some(Err(e)) => Err(io::Error::other(e.clone())),
-            }
+            Ok(sensor::reading_line(self.0.borrow().latest()?).into_bytes())
         }
         fn writable(&self) -> bool {
             true
         }
         fn write(&mut self, data: &[u8]) -> io::Result<()> {
             apply(&mut self.0.borrow_mut().offset, data)
+        }
+        fn devctl(&mut self, dcmd: i32, input: &[u8]) -> io::Result<Vec<u8>> {
+            let mut s = self.0.borrow_mut();
+            match dcmd {
+                proto::DCMD_SENSOR_READING => {
+                    Ok(Reading { millicelsius: s.latest()?, offset_mc: s.offset, sequence: s.sequence }.encode())
+                }
+                proto::DCMD_SENSOR_SET_OFFSET => {
+                    s.offset = offset_of(input)?;
+                    Ok(Vec::new())
+                }
+                proto::DCMD_SENSOR_STATS => Ok(proto::Stats::of(&s.stats).encode()),
+                _ => Err(io::Error::from(io::ErrorKind::Unsupported)),
+            }
         }
     }
 
@@ -192,6 +239,7 @@ mod sampled {
             let reading = sensor.millicelsius().map_err(|e| e.to_string());
             let mut s = shared.borrow_mut();
             s.latest = Some(reading);
+            s.sequence = tick.index;
             s.stats = tick.stats;
             drop(s);
             live.changed();

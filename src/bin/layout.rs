@@ -5,6 +5,7 @@
 
 #[cfg(target_os = "qnx")]
 fn main() {
+    use qnx_resmgr::proto::{DCMD_SENSOR_READING, DCMD_SENSOR_SET_OFFSET, DCMD_SENSOR_STATS, Reading, Stats};
     use qnx_resmgr::sys::*;
     use std::mem::offset_of;
 
@@ -19,6 +20,7 @@ fn main() {
         ("offset", "resmgr_io_funcs_t.write", IO_FUNCS_WRITE as i64),
         ("offset", "resmgr_io_funcs_t.close_ocb", IO_FUNCS_CLOSE_OCB as i64),
         ("offset", "resmgr_io_funcs_t.notify", IO_FUNCS_NOTIFY as i64),
+        ("offset", "resmgr_io_funcs_t.devctl", IO_FUNCS_DEVCTL as i64),
         ("size", "iofunc_attr_t", size_of::<IofuncAttr>() as i64),
         ("align", "iofunc_attr_t", align_of::<IofuncAttr>() as i64),
         ("offset", "iofunc_attr_t.nbytes", IOFUNC_ATTR_NBYTES as i64),
@@ -68,6 +70,26 @@ fn main() {
         ("offset", "struct itimerspec.it_interval", offset_of!(Itimerspec, interval) as i64),
         ("size", "struct pollfd", size_of::<PollFd>() as i64),
         ("const", "POLLIN", i64::from(POLLIN)),
+        ("size", "io_devctl_t", IO_DEVCTL_HEADER as i64),
+        ("offset", "struct _io_devctl.dcmd", IO_DEVCTL_DCMD as i64),
+        ("offset", "struct _io_devctl.nbytes", IO_DEVCTL_NBYTES as i64),
+        ("size", "struct _io_devctl_reply", IO_DEVCTL_REPLY_HEADER as i64),
+        ("offset", "struct _io_devctl_reply.nbytes", IO_DEVCTL_REPLY_NBYTES as i64),
+        ("const", "_RESMGR_DEFAULT", i64::from(RESMGR_DEFAULT)),
+        ("const", "ENOTTY", i64::from(ENOTTY)),
+        ("const", "EOVERFLOW", i64::from(EOVERFLOW)),
+        ("size", "sensor_reading_t", size_of::<Reading>() as i64),
+        ("offset", "sensor_reading_t.offset_mc", offset_of!(Reading, offset_mc) as i64),
+        ("offset", "sensor_reading_t.sequence", offset_of!(Reading, sequence) as i64),
+        ("size", "sensor_stats_t", size_of::<Stats>() as i64),
+        ("offset", "sensor_stats_t.missed", offset_of!(Stats, missed) as i64),
+        ("offset", "sensor_stats_t.ticks", offset_of!(Stats, ticks) as i64),
+        ("offset", "sensor_stats_t.late_min_us", offset_of!(Stats, late_min_us) as i64),
+        ("offset", "sensor_stats_t.late_max_us", offset_of!(Stats, late_max_us) as i64),
+        ("offset", "sensor_stats_t.late_mean_us", offset_of!(Stats, late_mean_us) as i64),
+        ("const", "DCMD_SENSOR_READING", i64::from(DCMD_SENSOR_READING)),
+        ("const", "DCMD_SENSOR_SET_OFFSET", i64::from(DCMD_SENSOR_SET_OFFSET)),
+        ("const", "DCMD_SENSOR_STATS", i64::from(DCMD_SENSOR_STATS)),
         ("const", "I2C_ADDRFMT_7BIT", i64::from(I2C_ADDRFMT_7BIT)),
         ("const", "DCMD_I2C_SEND", i64::from(DCMD_I2C_SEND)),
         ("const", "DCMD_I2C_SENDRECV", i64::from(DCMD_I2C_SENDRECV)),

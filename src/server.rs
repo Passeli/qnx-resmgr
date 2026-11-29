@@ -120,6 +120,8 @@ impl Server {
             let write: sys::IoHandler = io_write::<R>;
             let close: sys::IoHandler = io_close_ocb;
             let notify: sys::IoHandler = io_notify;
+            let devctl: sys::IoHandler = io_devctl::<R>;
+            sys::put(io.cast(), sys::IO_FUNCS_DEVCTL, devctl);
             sys::put(io.cast(), sys::IO_FUNCS_READ, read);
             sys::put(io.cast(), sys::IO_FUNCS_WRITE, write);
             sys::put(io.cast(), sys::IO_FUNCS_CLOSE_OCB, close);
@@ -282,6 +284,51 @@ unsafe extern "C" fn io_write<R: Resource>(ctp: sys::Ctp, msg: *mut c_void, ocb:
             return errno(&e);
         }
         sys::set_status(ctp, nbytes as c_long);
+        0
+    })
+}
+
+/// A devctl command: the C library's generic commands first, then the
+/// resource's. The reply's header and data are written to the client
+/// together; data longer than the client's buffer is refused with EOVERFLOW.
+unsafe extern "C" fn io_devctl<R: Resource>(ctp: sys::Ctp, msg: *mut c_void, ocb: *mut c_void) -> c_int {
+    guard(|| unsafe {
+        let status = sys::iofunc_devctl_default(ctp, msg, ocb);
+        if status != sys::RESMGR_DEFAULT {
+            return status;
+        }
+        let dcmd: i32 = sys::get(msg, sys::IO_DEVCTL_DCMD);
+        let nbytes = sys::get::<u32>(msg, sys::IO_DEVCTL_NBYTES) as usize;
+        if nbytes > WRITE_MAX {
+            return sys::EFBIG;
+        }
+        let mut input = Vec::new();
+        if crate::proto::sends_data(dcmd) && nbytes > 0 {
+            input.resize(nbytes, 0);
+            let got = sys::resmgr_msgget(ctp, input.as_mut_ptr().cast(), nbytes, sys::IO_DEVCTL_HEADER);
+            if got == -1 {
+                return errno(&io::Error::last_os_error());
+            }
+            if usize::try_from(got) != Ok(nbytes) {
+                return sys::EIO;
+            }
+        }
+        let node = &mut *core_of(ocb).cast::<Node<R>>();
+        let out = match node.resource.devctl(dcmd, &input) {
+            Ok(out) => out,
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => return sys::ENOTTY,
+            Err(e) => return errno(&e),
+        };
+        if out.len() > nbytes {
+            return sys::EOVERFLOW;
+        }
+        let mut reply = vec![0u8; sys::IO_DEVCTL_REPLY_HEADER];
+        sys::put::<u32>(reply.as_mut_ptr().cast(), sys::IO_DEVCTL_REPLY_NBYTES, out.len() as u32);
+        reply.extend_from_slice(&out);
+        if sys::resmgr_msgwrite(ctp, reply.as_ptr().cast(), reply.len(), 0) == -1 {
+            return errno(&io::Error::last_os_error());
+        }
+        sys::set_status(ctp, 0);
         0
     })
 }

@@ -1,0 +1,44 @@
+//! A client of the sensor driver's devctl interface ([`crate::proto`]): the
+//! typed side of `/dev/sensor0`, with no text to parse.
+
+use crate::proto::{self, Reading, Stats};
+use crate::sys;
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::ptr::null_mut;
+
+pub struct SensorClient {
+    file: File,
+}
+
+impl SensorClient {
+    pub fn open(path: &str) -> io::Result<Self> {
+        Ok(SensorClient { file: File::open(path)? })
+    }
+
+    /// Sends `dcmd` with `buf` as its data, in and out.
+    fn call(&self, dcmd: i32, buf: &mut [u8]) -> io::Result<()> {
+        let rc = unsafe { sys::devctl(self.file.as_raw_fd(), dcmd, buf.as_mut_ptr().cast(), buf.len(), null_mut()) };
+        if rc != sys::EOK {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        Ok(())
+    }
+
+    pub fn reading(&self) -> io::Result<Reading> {
+        let mut buf = [0u8; size_of::<Reading>()];
+        self.call(proto::DCMD_SENSOR_READING, &mut buf)?;
+        Reading::decode(&buf).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+    }
+
+    pub fn set_offset(&self, millicelsius: i32) -> io::Result<()> {
+        self.call(proto::DCMD_SENSOR_SET_OFFSET, &mut millicelsius.to_ne_bytes())
+    }
+
+    pub fn stats(&self) -> io::Result<Stats> {
+        let mut buf = [0u8; size_of::<Stats>()];
+        self.call(proto::DCMD_SENSOR_STATS, &mut buf)?;
+        Stats::decode(&buf).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+    }
+}

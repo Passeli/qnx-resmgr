@@ -15,6 +15,7 @@
 #include <time.h>
 #include <poll.h>
 #include <signal.h>
+#include "sensor_devctl.h"
 
 #define SIZE(t)       printf("size %s %zu\n", #t, sizeof(t))
 #define ALIGN(t)      printf("align %s %zu\n", #t, _Alignof(t))
@@ -32,6 +33,7 @@ int main(void) {
     OFF(resmgr_io_funcs_t, write);
     OFF(resmgr_io_funcs_t, close_ocb);
     OFF(resmgr_io_funcs_t, notify);
+    OFF(resmgr_io_funcs_t, devctl);
 
     SIZE(iofunc_attr_t);          ALIGN(iofunc_attr_t);
     OFF(iofunc_attr_t, nbytes);
@@ -88,6 +90,28 @@ int main(void) {
     OFF(struct itimerspec, it_interval);
     SIZE(struct pollfd);
     CONST(POLLIN);
+
+    SIZE(io_devctl_t);
+    OFF(struct _io_devctl, dcmd);
+    OFF(struct _io_devctl, nbytes);
+    SIZE(struct _io_devctl_reply);
+    OFF(struct _io_devctl_reply, nbytes);
+    CONST(_RESMGR_DEFAULT);
+    CONST(ENOTTY);
+    CONST(EOVERFLOW);
+
+    SIZE(sensor_reading_t);
+    OFF(sensor_reading_t, offset_mc);
+    OFF(sensor_reading_t, sequence);
+    SIZE(sensor_stats_t);
+    OFF(sensor_stats_t, missed);
+    OFF(sensor_stats_t, ticks);
+    OFF(sensor_stats_t, late_min_us);
+    OFF(sensor_stats_t, late_max_us);
+    OFF(sensor_stats_t, late_mean_us);
+    CONST(DCMD_SENSOR_READING);
+    CONST(DCMD_SENSOR_SET_OFFSET);
+    CONST(DCMD_SENSOR_STATS);
 
     SIZE(i2c_addr_t);
     SIZE(i2c_send_t);

@@ -25,6 +25,16 @@ pub trait Resource {
         let _ = data;
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
+
+    /// A devctl command a client sent: `input` is the data it carried to the
+    /// driver (empty for a command that only fetches), and the returned bytes
+    /// go back as the command's data. The C library's generic commands are
+    /// answered before this is asked. The default knows no command: an
+    /// `Unsupported` error reaches the client as ENOTTY.
+    fn devctl(&mut self, dcmd: i32, input: &[u8]) -> io::Result<Vec<u8>> {
+        let _ = (dcmd, input);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// The snapshot of each open file, keyed by its open control block.

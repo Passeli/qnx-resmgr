@@ -7,6 +7,8 @@
 //!   implementing [`content::Resource`]; no unsafe code is needed. Live paths
 //!   wake clients waiting in `poll`, and a timer runs fixed-rate ticks.
 //! - [`pace`]: a fixed-rate tick's deadline accounting (any host).
+//! - [`proto`]: the sensor's devctl commands and structures (any host), also
+//!   declared for C in `include/sensor_devctl.h`; [`client`] calls them (QNX).
 //! - [`i2c`]: an I2C bus trait, register access, a simulated bus (any host),
 //!   and the QNX I2C master driver's bus.
 //! - [`sensor`]: a demonstration sensor's register map and a simulated device
@@ -15,7 +17,10 @@
 
 pub mod content;
 pub mod i2c;
+#[cfg(target_os = "qnx")]
+pub mod client;
 pub mod pace;
+pub mod proto;
 pub mod sensor;
 #[cfg(target_os = "qnx")]
 pub mod server;
