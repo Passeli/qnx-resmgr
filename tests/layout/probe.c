@@ -12,6 +12,9 @@
 #include <errno.h>
 #include <devctl.h>
 #include <hw/i2c.h>
+#include <time.h>
+#include <poll.h>
+#include <signal.h>
 
 #define SIZE(t)       printf("size %s %zu\n", #t, sizeof(t))
 #define ALIGN(t)      printf("align %s %zu\n", #t, _Alignof(t))
@@ -28,6 +31,7 @@ int main(void) {
     OFF(resmgr_io_funcs_t, read);
     OFF(resmgr_io_funcs_t, write);
     OFF(resmgr_io_funcs_t, close_ocb);
+    OFF(resmgr_io_funcs_t, notify);
 
     SIZE(iofunc_attr_t);          ALIGN(iofunc_attr_t);
     OFF(iofunc_attr_t, nbytes);
@@ -64,6 +68,26 @@ int main(void) {
     CONST(EINVAL);
     CONST(ENOSYS);
     CONST(EFBIG);
+    CONST(EAGAIN);
+
+    SIZE(iofunc_notify_t);
+    CONST(IOFUNC_NOTIFY_INPUT);
+    CONST(_NOTIFY_COND_INPUT);
+    SIZE(struct sigevent);
+    OFF(struct sigevent, __sigev_un1);
+    OFF(struct sigevent, sigev_value);
+    OFF(struct sigevent, __sigev_un2);
+    CONST(SIGEV_PULSE);
+    CONST(SIGEV_PULSE_PRIO_INHERIT);
+    CONST(MSG_FLAG_ALLOC_PULSE);
+    CONST(MSG_FLAG_SIDE_CHANNEL);
+    CONST(CLOCK_MONOTONIC);
+    SIZE(timer_t);
+    SIZE(struct timespec);
+    SIZE(struct itimerspec);
+    OFF(struct itimerspec, it_interval);
+    SIZE(struct pollfd);
+    CONST(POLLIN);
 
     SIZE(i2c_addr_t);
     SIZE(i2c_send_t);

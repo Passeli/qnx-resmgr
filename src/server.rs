@@ -1,28 +1,74 @@
 //! A resource manager whose files are [`Resource`]s: no unsafe code is needed
-//! to serve one. A path is read-only unless its resource is writable; then
-//! each client write reaches [`Resource::write`] whole, up to [`WRITE_MAX`]
-//! bytes. A panic in a resource ends that one request with EIO, and the
-//! server goes on.
+//! to serve one.
+//!
+//! - A path is read-only unless its resource is writable; then each client
+//!   write reaches [`Resource::write`] whole, up to [`WRITE_MAX`] bytes.
+//! - [`Server::attach`] serves a plain file: `poll` and `select` always find
+//!   it readable. [`Server::attach_live`] serves one whose content changes:
+//!   it returns a [`Path`], and a client waiting in `poll` or `select` wakes
+//!   when [`Path::changed`] is called and it has not read since.
+//! - [`Server::every`] runs a closure at a fixed rate from a QNX timer, on the
+//!   server's one thread, with each tick's lateness against the schedule.
+//! - A panic in a resource or a tick ends that one request or tick, and the
+//!   server goes on.
 
 use crate::content::{Resource, Snapshots};
+use crate::pace::{Pace, Tick};
 use crate::sys;
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::ffi::{CString, c_int, c_long, c_void};
+use std::ffi::{CString, c_int, c_long, c_uint, c_void};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 
-/// One attached path. `attr` comes first so that the C library's pointer to
-/// the attribute block (`ocb->attr`) is also a pointer to the node.
+/// The part of a path that is the same for every resource type. `attr` comes
+/// first so that the C library's pointer to the attribute block (`ocb->attr`)
+/// is also a pointer to the core, and to the node it begins.
+#[repr(C)]
+struct NodeCore {
+    attr: sys::IofuncAttr,
+    /// The clients armed by `poll` or `select`, per condition (input, output,
+    /// out-of-band).
+    notify: [sys::IofuncNotify; 3],
+    live: bool,
+    /// How many times the content has changed.
+    generation: u64,
+    /// The generation each open last read.
+    seen: HashMap<usize, u64>,
+    snapshots: Snapshots,
+}
+
 #[repr(C)]
 struct Node<R> {
-    attr: sys::IofuncAttr,
-    snapshots: Snapshots,
+    core: NodeCore,
     resource: R,
 }
 
 /// The largest write a resource is given; a larger one is refused with EFBIG.
 pub const WRITE_MAX: usize = 4096;
+
+/// A path served by [`Server::attach_live`].
+pub struct Path {
+    core: *mut NodeCore,
+}
+
+impl Path {
+    /// The content has changed: clients waiting in `poll` or `select` wake,
+    /// and each open reads as unread until it reads again.
+    pub fn changed(&self) {
+        unsafe {
+            (*self.core).generation += 1;
+            sys::iofunc_notify_trigger((&raw mut (*self.core).notify).cast(), 1, sys::IOFUNC_NOTIFY_INPUT);
+        }
+    }
+}
+
+struct Timer {
+    pace: Pace,
+    tick: Box<dyn FnMut(&Tick)>,
+}
 
 pub struct Server {
     dpp: sys::Dispatch,
@@ -37,27 +83,48 @@ impl Server {
         Ok(Server { dpp })
     }
 
-    /// Serves `resource` at `path` (registering a path needs the path-space
-    /// ability, so this runs as root). The path stays until the process ends.
+    /// Serves `resource` at `path` as a plain file (registering a path needs
+    /// the path-space ability, so this runs as root). The path stays until the
+    /// process ends.
     pub fn attach<R: Resource + 'static>(&mut self, path: &str, resource: R) -> io::Result<()> {
+        self.attach_node(path, resource, false).map(drop)
+    }
+
+    /// Serves `resource` at `path` as a file whose content changes; the
+    /// returned [`Path`] says when it has.
+    pub fn attach_live<R: Resource + 'static>(&mut self, path: &str, resource: R) -> io::Result<Path> {
+        self.attach_node(path, resource, true)
+    }
+
+    fn attach_node<R: Resource + 'static>(&mut self, path: &str, resource: R, live: bool) -> io::Result<Path> {
         let cpath = CString::new(path).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let mode = if resource.writable() { 0o644 } else { 0o444 };
         // The C library keeps pointers to these for as long as the path is attached.
         let rattr = Box::into_raw(Box::new(sys::ResmgrAttr::zeroed()));
         let connect = Box::into_raw(Box::new(sys::ConnectFuncs::zeroed()));
         let io = Box::into_raw(Box::new(sys::IoFuncs::zeroed()));
-        let node = Box::into_raw(Box::new(Node { attr: sys::IofuncAttr::zeroed(), snapshots: Snapshots::default(), resource }));
+        let core = NodeCore {
+            attr: sys::IofuncAttr::zeroed(),
+            notify: [sys::IofuncNotify::empty(), sys::IofuncNotify::empty(), sys::IofuncNotify::empty()],
+            live,
+            generation: 0,
+            seen: HashMap::new(),
+            snapshots: Snapshots::default(),
+        };
+        let node = Box::into_raw(Box::new(Node { core, resource }));
         unsafe {
             sys::put::<u32>(rattr.cast(), sys::RESMGR_ATTR_NPARTS_MAX, 1);
             sys::put::<usize>(rattr.cast(), sys::RESMGR_ATTR_MSG_MAX_SIZE, 2048);
             sys::iofunc_func_init(sys::RESMGR_CONNECT_NFUNCS, connect, sys::RESMGR_IO_NFUNCS, io);
             let read: sys::IoHandler = io_read::<R>;
             let write: sys::IoHandler = io_write::<R>;
-            let close: sys::IoHandler = io_close_ocb::<R>;
+            let close: sys::IoHandler = io_close_ocb;
+            let notify: sys::IoHandler = io_notify;
             sys::put(io.cast(), sys::IO_FUNCS_READ, read);
             sys::put(io.cast(), sys::IO_FUNCS_WRITE, write);
             sys::put(io.cast(), sys::IO_FUNCS_CLOSE_OCB, close);
-            let attr = &raw mut (*node).attr;
+            sys::put(io.cast(), sys::IO_FUNCS_NOTIFY, notify);
+            let attr = &raw mut (*node).core.attr;
             sys::iofunc_attr_init_sized(attr, sys::S_IFNAM | mode, null_mut(), null_mut(), size_of::<sys::IofuncAttr>());
             if sys::resmgr_attach(self.dpp, rattr, cpath.as_ptr(), sys::FTYPE_ANY, 0, connect, io, attr.cast()) == -1 {
                 let err = io::Error::last_os_error();
@@ -67,12 +134,43 @@ impl Server {
                 drop(Box::from_raw(rattr));
                 return Err(err);
             }
+            Ok(Path { core: &raw mut (*node).core })
+        }
+    }
+
+    /// Calls `tick` every `period`, from a monotonic-clock timer whose pulses
+    /// arrive on the server's own channel, so a tick never runs while a
+    /// request is being answered. The first tick comes one period from now.
+    pub fn every(&mut self, period: Duration, tick: impl FnMut(&Tick) + 'static) -> io::Result<()> {
+        if period.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a zero period"));
+        }
+        let timer = Box::into_raw(Box::new(Timer { pace: Pace::new(period, Instant::now()), tick: Box::new(tick) }));
+        unsafe {
+            let code = sys::pulse_attach(self.dpp, sys::MSG_FLAG_ALLOC_PULSE, 0, on_pulse, timer.cast());
+            if code == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            let coid = sys::message_connect(self.dpp, sys::MSG_FLAG_SIDE_CHANNEL);
+            if coid == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            let code = i16::try_from(code).map_err(|_| io::Error::other("pulse code out of range"))?;
+            let mut event = sys::SigEvent::pulse(coid, sys::SIGEV_PULSE_PRIO_INHERIT, code, null_mut());
+            let mut id: c_int = 0;
+            if sys::timer_create(sys::CLOCK_MONOTONIC, &mut event, &mut id) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            let every = sys::Timespec::of(period);
+            (*timer).pace = Pace::new(period, Instant::now());
+            if sys::timer_settime(id, 0, &sys::Itimerspec { value: every, interval: every }, null_mut()) == -1 {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(())
     }
 
-    /// Answers requests on every attached path, one at a time, until a
-    /// dispatch call fails.
+    /// Answers requests and ticks, one at a time, until a dispatch call fails.
     pub fn run(self) -> io::Result<Infallible> {
         unsafe {
             let mut ctp = sys::dispatch_context_alloc(self.dpp);
@@ -96,6 +194,7 @@ fn errno(e: &io::Error) -> c_int {
     e.raw_os_error().unwrap_or(match e.kind() {
         io::ErrorKind::Unsupported => sys::ENOSYS,
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => sys::EINVAL,
+        io::ErrorKind::WouldBlock => sys::EAGAIN,
         _ => sys::EIO,
     })
 }
@@ -103,6 +202,14 @@ fn errno(e: &io::Error) -> c_int {
 /// Runs a handler body, turning a panic into EIO for this request.
 fn guard(body: impl FnOnce() -> c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(body)).unwrap_or(sys::EIO)
+}
+
+/// The core of the path `ocb` was opened on.
+///
+/// # Safety
+/// `ocb` must be an open control block of a path this server attached.
+unsafe fn core_of(ocb: *mut c_void) -> *mut NodeCore {
+    unsafe { sys::get::<*mut NodeCore>(ocb, sys::IOFUNC_OCB_ATTR) }
 }
 
 /// Copies the part of the open's snapshot from its offset, as much as the
@@ -117,18 +224,19 @@ unsafe extern "C" fn io_read<R: Resource>(ctp: sys::Ctp, msg: *mut c_void, ocb: 
         if xtype & sys::IO_XTYPE_MASK != sys::IO_XTYPE_NONE {
             return sys::ENOSYS;
         }
-        let node = &mut *sys::get::<*mut Node<R>>(ocb, sys::IOFUNC_OCB_ATTR);
+        let node = &mut *core_of(ocb).cast::<Node<R>>();
         let Ok(offset) = u64::try_from(sys::get::<i64>(ocb, sys::IOFUNC_OCB_OFFSET)) else {
             return sys::EINVAL;
         };
         let asked: u32 = sys::get(msg, sys::IO_READ_NBYTES);
-        let Node { attr, snapshots, resource } = node;
-        let (chunk, total) = match snapshots.read(ocb.addr(), offset, asked as usize, || resource.content()) {
+        let Node { core, resource } = node;
+        let (chunk, total) = match core.snapshots.read(ocb.addr(), offset, asked as usize, || resource.content()) {
             Ok(r) => r,
             Err(e) => return errno(&e),
         };
+        core.seen.insert(ocb.addr(), core.generation);
         // the size `ls -l` and stat show is the snapshot read last
-        sys::put::<i64>((attr as *mut sys::IofuncAttr).cast(), sys::IOFUNC_ATTR_NBYTES, total as i64);
+        sys::put::<i64>((&raw mut core.attr).cast(), sys::IOFUNC_ATTR_NBYTES, total as i64);
         let n = chunk.len();
         if n > 0 && sys::resmgr_msgwrite(ctp, chunk.as_ptr().cast(), n, 0) == -1 {
             return errno(&io::Error::last_os_error());
@@ -146,7 +254,7 @@ unsafe extern "C" fn io_read<R: Resource>(ctp: sys::Ctp, msg: *mut c_void, ocb: 
 /// by the file's read-only mode.
 unsafe extern "C" fn io_write<R: Resource>(ctp: sys::Ctp, msg: *mut c_void, ocb: *mut c_void) -> c_int {
     guard(|| unsafe {
-        let node = &mut *sys::get::<*mut Node<R>>(ocb, sys::IOFUNC_OCB_ATTR);
+        let node = &mut *core_of(ocb).cast::<Node<R>>();
         if !node.resource.writable() {
             return sys::ENOSYS;
         }
@@ -178,11 +286,38 @@ unsafe extern "C" fn io_write<R: Resource>(ctp: sys::Ctp, msg: *mut c_void, ocb:
     })
 }
 
-/// Drops the open's snapshot, then lets the C library close it.
-unsafe extern "C" fn io_close_ocb<R: Resource>(ctp: sys::Ctp, reserved: *mut c_void, ocb: *mut c_void) -> c_int {
+/// `poll` and `select`: input is ready on a plain file always, and on a live
+/// one when its content changed after this open last read it. A client that
+/// finds nothing ready is armed, and [`Path::changed`] wakes it.
+unsafe extern "C" fn io_notify(ctp: sys::Ctp, msg: *mut c_void, ocb: *mut c_void) -> c_int {
+    guard(|| unsafe {
+        let core = &mut *core_of(ocb);
+        let ready = !core.live || core.generation > core.seen.get(&ocb.addr()).copied().unwrap_or(0);
+        let trig = if ready { sys::NOTIFY_COND_INPUT } else { 0 };
+        sys::iofunc_notify(ctp, msg, (&raw mut core.notify).cast(), trig, std::ptr::null(), null_mut())
+    })
+}
+
+/// Forgets the open's snapshot and what it read, drops any arming it left,
+/// then lets the C library close it.
+unsafe extern "C" fn io_close_ocb(ctp: sys::Ctp, reserved: *mut c_void, ocb: *mut c_void) -> c_int {
     unsafe {
-        let node = sys::get::<*mut Node<R>>(ocb, sys::IOFUNC_OCB_ATTR);
-        let _ = catch_unwind(AssertUnwindSafe(|| (*node).snapshots.close(ocb.addr())));
+        let core = core_of(ocb);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            (*core).seen.remove(&ocb.addr());
+            (*core).snapshots.close(ocb.addr());
+        }));
+        sys::iofunc_notify_remove(ctp, (&raw mut (*core).notify).cast());
         sys::iofunc_close_ocb_default(ctp, reserved, ocb)
     }
+}
+
+/// A timer pulse: records the tick against the schedule and runs its closure.
+unsafe extern "C" fn on_pulse(_ctp: *mut c_void, _code: c_int, _flags: c_uint, handle: *mut c_void) -> c_int {
+    unsafe {
+        let timer = &mut *handle.cast::<Timer>();
+        let tick = timer.pace.tick(Instant::now());
+        let _ = catch_unwind(AssertUnwindSafe(|| (timer.tick)(&tick)));
+    }
+    0
 }

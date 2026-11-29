@@ -30,6 +30,7 @@ pub const RESMGR_ATTR_MSG_MAX_SIZE: usize = 8; // size_t
 pub const IO_FUNCS_READ: usize = 8; // function pointer
 pub const IO_FUNCS_WRITE: usize = 16; // function pointer
 pub const IO_FUNCS_CLOSE_OCB: usize = 24; // function pointer
+pub const IO_FUNCS_NOTIFY: usize = 40; // function pointer
 pub const IOFUNC_ATTR_NBYTES: usize = 56; // off_t
 pub const IOFUNC_OCB_ATTR: usize = 0; // iofunc_attr_t *
 pub const IOFUNC_OCB_OFFSET: usize = 16; // off_t
@@ -49,7 +50,16 @@ pub const RESMGR_IO_NFUNCS: c_uint = 33;
 pub const EOK: c_int = 0;
 pub const EIO: c_int = 5;
 pub const EINVAL: c_int = 22;
+pub const EAGAIN: c_int = 11;
 pub const EFBIG: c_int = 27;
+pub const IOFUNC_NOTIFY_INPUT: c_int = 0;
+pub const NOTIFY_COND_INPUT: c_int = 0x1000_0000;
+pub const SIGEV_PULSE: c_int = 4;
+pub const SIGEV_PULSE_PRIO_INHERIT: i16 = -1;
+pub const MSG_FLAG_ALLOC_PULSE: c_int = 0x0000_0002;
+pub const MSG_FLAG_SIDE_CHANNEL: c_int = 0x0000_0200;
+pub const CLOCK_MONOTONIC: c_int = 2;
+pub const POLLIN: i16 = 0x0005;
 pub const ENOSYS: c_int = 89;
 
 /// `resmgr_context_t`, `dispatch_t` and the message unions stay behind raw
@@ -91,6 +101,98 @@ pub struct I2cSendRecv {
 
 pub const I2C_ADDRFMT_7BIT: u32 = 0x0002;
 
+/// `iofunc_notify_t`: the clients armed for one condition. The C library
+/// keeps the list; Rust only starts it empty and passes it back.
+#[repr(C)]
+pub struct IofuncNotify {
+    pub cnt: c_int,
+    pub list: *mut c_void,
+}
+
+impl IofuncNotify {
+    pub const fn empty() -> Self {
+        IofuncNotify { cnt: 0, list: std::ptr::null_mut() }
+    }
+}
+
+/// `struct sigevent`'s first union: a pulse names its connection here.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union SigevUn1 {
+    pub coid: c_int,
+    pub ptr: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SigevCodePriority {
+    pub code: i16,
+    pub priority: i16,
+}
+
+/// `struct sigevent`'s second union: a pulse's code and priority.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union SigevUn2 {
+    pub st: SigevCodePriority,
+    pub ptr: *mut c_void,
+}
+
+/// `struct sigevent`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SigEvent {
+    pub notify: c_int,
+    pub un1: SigevUn1,
+    pub value: *mut c_void,
+    pub un2: SigevUn2,
+}
+
+impl SigEvent {
+    /// `SIGEV_PULSE_INIT(ev, coid, priority, code, value)`.
+    pub fn pulse(coid: c_int, priority: i16, code: i16, value: *mut c_void) -> Self {
+        let mut un1 = SigevUn1 { ptr: std::ptr::null_mut() };
+        un1.coid = coid;
+        let mut un2 = SigevUn2 { ptr: std::ptr::null_mut() };
+        un2.st = SigevCodePriority { code, priority };
+        SigEvent { notify: SIGEV_PULSE, un1, value, un2 }
+    }
+}
+
+/// `struct timespec`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Timespec {
+    pub sec: i64,
+    pub nsec: c_long,
+}
+
+impl Timespec {
+    pub fn of(d: std::time::Duration) -> Self {
+        Timespec { sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX), nsec: c_long::from(d.subsec_nanos()) }
+    }
+}
+
+/// `struct itimerspec`: on QNX the first expiry comes before the interval.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Itimerspec {
+    pub value: Timespec,
+    pub interval: Timespec,
+}
+
+/// `struct pollfd`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    pub fd: c_int,
+    pub events: i16,
+    pub revents: i16,
+}
+
+/// `message_context_t` stays behind a raw pointer, as the resource context does.
+pub type PulseHandler = unsafe extern "C" fn(ctp: *mut c_void, code: c_int, flags: c_uint, handle: *mut c_void) -> c_int;
+
 const DCMD_MISC: u32 = 0x05;
 const DEVDIR_TO: u32 = 0x8000_0000;
 const DEVDIR_TOFROM: u32 = 0xC000_0000;
@@ -129,6 +231,14 @@ unsafe extern "C" {
     pub fn resmgr_msgget(ctp: Ctp, msg: *mut c_void, size: usize, offset: usize) -> isize;
     pub fn iofunc_close_ocb_default(ctp: Ctp, reserved: *mut c_void, ocb: *mut c_void) -> c_int;
     pub fn resmgr_msgwrite(ctp: Ctp, msg: *const c_void, size: usize, offset: usize) -> isize;
+    pub fn iofunc_notify(ctp: Ctp, msg: *mut c_void, nop: *mut IofuncNotify, trig: c_int, notifycnts: *const c_int, armed: *mut c_int) -> c_int;
+    pub fn iofunc_notify_trigger(nop: *mut IofuncNotify, cnt: c_int, index: c_int);
+    pub fn iofunc_notify_remove(ctp: Ctp, nop: *mut IofuncNotify);
+    pub fn pulse_attach(dpp: Dispatch, flags: c_int, code: c_int, func: PulseHandler, handle: *mut c_void) -> c_int;
+    pub fn message_connect(dpp: Dispatch, flags: c_int) -> c_int;
+    pub fn timer_create(clock: c_int, evp: *mut SigEvent, timerid: *mut c_int) -> c_int;
+    pub fn timer_settime(timerid: c_int, flags: c_int, value: *const Itimerspec, ovalue: *mut Itimerspec) -> c_int;
+    pub fn poll(fds: *mut PollFd, nfds: c_uint, timeout_ms: c_int) -> c_int;
     /// Returns EOK or an errno value; it does not set `errno`.
     pub fn devctl(fd: c_int, dcmd: c_int, data: *mut c_void, nbytes: usize, info: *mut c_int) -> c_int;
 }
