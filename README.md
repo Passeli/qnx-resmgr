@@ -1,0 +1,76 @@
+# qnx-resmgr
+
+Resource managers for QNX 8.0 in safe Rust, and an I2C layer for the device drivers behind them.
+
+On QNX, a driver is a process that registers a path (`/dev/sensor0`) and answers the open, read and write messages that clients' ordinary file calls send it. The C library for this, `iofunc` and `resmgr`, works through function tables, opaque structures and offsets. This crate wraps it, so that a driver in Rust is a type with one method:
+
+```rust
+struct Temperature(DemoSensor<Box<dyn I2cBus>>);
+
+impl Resource for Temperature {
+    fn content(&mut self) -> io::Result<Vec<u8>> {
+        Ok(sensor::reading_line(self.0.millicelsius()?).into_bytes())
+    }
+}
+
+let mut server = Server::new()?;
+server.attach("/dev/sensor0", temperature)?;
+server.run()?;
+```
+
+`cat /dev/sensor0` then prints `temperature_mC 21250`.
+
+## What it gives a driver
+
+- **No unsafe code in the driver.** All of it sits in `src/server.rs` and `src/sys.rs`.
+- **Reads that don't tear.** Each open file keeps a snapshot, taken when it is read from offset 0. A client reading in small pieces gets one whole reading, never the start of one and the end of the next. Another client opening meanwhile gets its own.
+- **A panic is one failed read, not a dead driver.** A panic inside `content` answers that request with `EIO`, and the server goes on serving.
+- **Writes are refused.** The C library's default accepts a write and drops its data, and root isn't stopped by a read-only mode.
+- **I2C behind a trait.** `I2cBus` has two implementations:
+  - `QnxI2c`, over a QNX I2C master such as `/dev/i2c1`, using its `DCMD_I2C_SEND` and `DCMD_I2C_SENDRECV` devctl commands;
+  - `SimBus`, a simulated bus with register-file devices. A driver can be tested on any machine, with no hardware.
+  
+  `RegisterDevice` adds the register access most sensors use.
+- **Every hand-written C layout is checked on the target.** `src/sys.rs` declares the C structures by hand: sizes, offsets and constants. The `layout` binary prints all of them, `tests/layout/probe.c` prints the same names from the C headers, and `tests/pi/layout-check.sh` fails on any difference.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `src/content.rs` | the `Resource` trait and the per-open snapshots (any host) |
+| `src/server.rs` | the resource manager (QNX) |
+| `src/i2c.rs` | `I2cBus`, `RegisterDevice`, `SimBus`, `SimRegisters` (any host); `QnxI2c` (QNX) |
+| `src/sensor.rs` | a demonstration sensor's register map and a simulated device for it |
+| `src/sys.rs` | the C declarations (QNX) |
+| `src/bin/hello.rs` | `/dev/hello`, a fixed message |
+| `src/bin/sensor.rs` | `/dev/sensor0`, the demonstration sensor, simulated or on a bus |
+| `src/bin/layout.rs` | prints the declarations for the layout check |
+| `tests/pi/` | checks run on the target |
+
+## The demonstration sensor
+
+No particular sensor is chosen yet. `src/sensor.rs` defines a small temperature sensor's register map: an identity register, a 16-bit temperature and a control register. It also has a simulated device that answers to the map. `sensor --sim` serves it with no hardware attached. A real sensor is another driver type over the same `RegisterDevice`.
+
+## Building
+
+The QNX Software Development Platform 8.0 ships the Rust toolchain (Ferrocene), with targets `aarch64-unknown-qnx` and `x86_64-pc-qnx`.
+
+```sh
+. ~/qnx800/qnxsdp-env.sh
+cargo test --target x86_64-unknown-linux-gnu      # unit tests, on the host
+cargo build --release                             # aarch64-unknown-qnx, per .cargo/config.toml
+qcc -Vgcc_ntoaarch64le -o target/probe tests/layout/probe.c
+cargo run --target x86_64-unknown-linux-gnu --bin sensor -- --sim --print
+```
+
+## On the target
+
+Copy `target/aarch64-unknown-qnx/release/{hello,sensor,layout}`, `target/probe` and `tests/pi/*.sh` to one folder, then run as root:
+
+```sh
+./layout-check.sh    # the Rust declarations match the C headers
+./hello-check.sh     # /dev/hello: cat, short reads, a refused write, gone with the server
+./sensor-check.sh    # /dev/sensor0: readings change per open, short reads give one whole reading
+```
+
+The target used is a Raspberry Pi 5 running QNX 8.0.

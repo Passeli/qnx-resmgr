@@ -1,0 +1,113 @@
+//! The demonstration sensor: a small temperature sensor's register map, and a
+//! simulated device that answers to it. It stands in for a real sensor until
+//! one is chosen; a real driver is another type over the same
+//! [`RegisterDevice`].
+//!
+//! | Register | Bytes | Meaning |
+//! |---|---|---|
+//! | 0x00 | 1 | identity, reads 0x5a |
+//! | 0x01 | 2 | temperature, signed, high byte first, in 1/256 °C |
+//! | 0x10 | 1 | control: bit 0 starts measuring |
+
+use crate::i2c::{I2cBus, RegisterDevice, SimRegisters};
+use std::io;
+
+pub const ADDRESS: u8 = 0x48;
+pub const REG_ID: u8 = 0x00;
+pub const ID: u8 = 0x5a;
+pub const REG_TEMP: u8 = 0x01;
+pub const REG_CTRL: u8 = 0x10;
+pub const CTRL_ENABLE: u8 = 0x01;
+
+pub struct DemoSensor<B> {
+    dev: RegisterDevice<B>,
+}
+
+impl<B: I2cBus> DemoSensor<B> {
+    /// Checks the identity register and starts measuring.
+    pub fn open(bus: B, addr: u8) -> io::Result<Self> {
+        let mut dev = RegisterDevice::new(bus, addr)?;
+        let id = dev.read_u8(REG_ID)?;
+        if id != ID {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("identity {id:#04x} at {addr:#04x}, expected {ID:#04x}")));
+        }
+        dev.write(REG_CTRL, &[CTRL_ENABLE])?;
+        Ok(DemoSensor { dev })
+    }
+
+    pub fn millicelsius(&mut self) -> io::Result<i32> {
+        Ok(i32::from(self.dev.read_be_i16(REG_TEMP)?) * 1000 / 256)
+    }
+}
+
+/// One reading as the served file shows it.
+pub fn reading_line(millicelsius: i32) -> String {
+    format!("temperature_mC {millicelsius}\n")
+}
+
+/// A simulated device with this register map. It reads 0 until started; then
+/// each read steps the temperature by 0.25 °C from 20.00 °C up to 25.00 °C and
+/// back down, over and over.
+pub fn simulated() -> SimRegisters {
+    let mut regs = [0u8; 256];
+    regs[usize::from(REG_ID)] = ID;
+    let mut step = 0;
+    SimRegisters::new(regs).before_read(move |r| {
+        if r[usize::from(REG_CTRL)] & CTRL_ENABLE == 0 {
+            return;
+        }
+        let t = step % 40;
+        step += 1;
+        let quarters = if t <= 20 { t } else { 40 - t };
+        let raw = i16::try_from(20 * 256 + quarters * 64).expect("20 to 25 °C fits in 16 bits");
+        let at = usize::from(REG_TEMP);
+        r[at..at + 2].copy_from_slice(&raw.to_be_bytes());
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i2c::SimBus;
+
+    #[test]
+    fn the_simulated_device_steps_up_and_back() {
+        let mut s = DemoSensor::open(SimBus::default().with(ADDRESS, simulated()), ADDRESS).unwrap();
+        let got: Vec<i32> = (0..42).map(|_| s.millicelsius().unwrap()).collect();
+        assert_eq!(got[0], 20000);
+        assert_eq!(got[1], 20250);
+        assert_eq!(got[20], 25000);
+        assert_eq!(got[21], 24750);
+        assert_eq!(got[40], 20000);
+        assert_eq!(got[41], 20250);
+    }
+
+    #[test]
+    fn a_wrong_identity_is_refused() {
+        let mut regs = [0u8; 256];
+        regs[usize::from(REG_ID)] = 0x11;
+        let err = DemoSensor::open(SimBus::default().with(ADDRESS, SimRegisters::new(regs)), ADDRESS).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "identity 0x11 at 0x48, expected 0x5a");
+    }
+
+    #[test]
+    fn no_device_at_the_address_is_an_error_not_a_reading() {
+        assert!(DemoSensor::open(SimBus::default(), ADDRESS).is_err());
+    }
+
+    #[test]
+    fn open_starts_measuring() {
+        let mut bus = SimBus::default().with(ADDRESS, simulated());
+        // before open the device reads 0
+        let mut dev = RegisterDevice::new(&mut bus, ADDRESS).unwrap();
+        assert_eq!(dev.read_be_i16(REG_TEMP).unwrap(), 0);
+        let mut s = DemoSensor::open(&mut bus, ADDRESS).unwrap();
+        assert_eq!(s.millicelsius().unwrap(), 20000);
+    }
+
+    #[test]
+    fn the_line_names_its_unit() {
+        assert_eq!(reading_line(-1250), "temperature_mC -1250\n");
+    }
+}

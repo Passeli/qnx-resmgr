@@ -1,0 +1,60 @@
+//! Prints every size, offset and constant `src/sys.rs` states, one
+//! "kind name value" line each, in the format `tests/layout/probe.c` prints
+//! from the C headers. `tests/pi/layout-check.sh` requires every line here to
+//! appear in the probe's output.
+
+#[cfg(target_os = "qnx")]
+fn main() {
+    use qnx_resmgr::sys::*;
+    use std::mem::offset_of;
+
+    let lines: &[(&str, &str, i64)] = &[
+        ("size", "resmgr_attr_t", size_of::<ResmgrAttr>() as i64),
+        ("align", "resmgr_attr_t", align_of::<ResmgrAttr>() as i64),
+        ("offset", "resmgr_attr_t.nparts_max", RESMGR_ATTR_NPARTS_MAX as i64),
+        ("offset", "resmgr_attr_t.msg_max_size", RESMGR_ATTR_MSG_MAX_SIZE as i64),
+        ("size", "resmgr_connect_funcs_t", size_of::<ConnectFuncs>() as i64),
+        ("size", "resmgr_io_funcs_t", size_of::<IoFuncs>() as i64),
+        ("offset", "resmgr_io_funcs_t.read", IO_FUNCS_READ as i64),
+        ("offset", "resmgr_io_funcs_t.write", IO_FUNCS_WRITE as i64),
+        ("offset", "resmgr_io_funcs_t.close_ocb", IO_FUNCS_CLOSE_OCB as i64),
+        ("size", "iofunc_attr_t", size_of::<IofuncAttr>() as i64),
+        ("align", "iofunc_attr_t", align_of::<IofuncAttr>() as i64),
+        ("offset", "iofunc_attr_t.nbytes", IOFUNC_ATTR_NBYTES as i64),
+        ("offset", "iofunc_ocb_t.attr", IOFUNC_OCB_ATTR as i64),
+        ("offset", "iofunc_ocb_t.offset", IOFUNC_OCB_OFFSET as i64),
+        ("offset", "resmgr_context_t.status", RESMGR_CONTEXT_STATUS as i64),
+        ("offset", "struct _io_read.nbytes", IO_READ_NBYTES as i64),
+        ("offset", "struct _io_read.xtype", IO_READ_XTYPE as i64),
+        ("size", "i2c_addr_t", size_of::<I2cAddr>() as i64),
+        ("size", "i2c_send_t", size_of::<I2cSend>() as i64),
+        ("offset", "i2c_send_t.len", offset_of!(I2cSend, len) as i64),
+        ("offset", "i2c_send_t.stop", offset_of!(I2cSend, stop) as i64),
+        ("size", "i2c_sendrecv_t", size_of::<I2cSendRecv>() as i64),
+        ("offset", "i2c_sendrecv_t.send_len", offset_of!(I2cSendRecv, send_len) as i64),
+        ("offset", "i2c_sendrecv_t.recv_len", offset_of!(I2cSendRecv, recv_len) as i64),
+        ("offset", "i2c_sendrecv_t.stop", offset_of!(I2cSendRecv, stop) as i64),
+        ("const", "_FTYPE_ANY", i64::from(FTYPE_ANY)),
+        ("const", "S_IFNAM", i64::from(S_IFNAM)),
+        ("const", "_IO_XTYPE_MASK", i64::from(IO_XTYPE_MASK)),
+        ("const", "_IO_XTYPE_NONE", i64::from(IO_XTYPE_NONE)),
+        ("const", "_RESMGR_CONNECT_NFUNCS", i64::from(RESMGR_CONNECT_NFUNCS)),
+        ("const", "_RESMGR_IO_NFUNCS", i64::from(RESMGR_IO_NFUNCS)),
+        ("const", "EOK", i64::from(EOK)),
+        ("const", "EIO", i64::from(EIO)),
+        ("const", "EINVAL", i64::from(EINVAL)),
+        ("const", "ENOSYS", i64::from(ENOSYS)),
+        ("const", "I2C_ADDRFMT_7BIT", i64::from(I2C_ADDRFMT_7BIT)),
+        ("const", "DCMD_I2C_SEND", i64::from(DCMD_I2C_SEND)),
+        ("const", "DCMD_I2C_SENDRECV", i64::from(DCMD_I2C_SENDRECV)),
+    ];
+    for (kind, name, value) in lines {
+        println!("{kind} {name} {value}");
+    }
+}
+
+#[cfg(not(target_os = "qnx"))]
+fn main() {
+    eprintln!("layout: the declarations it prints are QNX's");
+    std::process::exit(2);
+}

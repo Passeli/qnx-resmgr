@@ -9,6 +9,9 @@
 #include <sys/resmgr.h>
 #include <sys/iomsg.h>
 #include <sys/stat.h>
+#include <errno.h>
+#include <devctl.h>
+#include <hw/i2c.h>
 
 #define SIZE(t)       printf("size %s %zu\n", #t, sizeof(t))
 #define ALIGN(t)      printf("align %s %zu\n", #t, _Alignof(t))
@@ -24,10 +27,12 @@ int main(void) {
     SIZE(resmgr_io_funcs_t);      ALIGN(resmgr_io_funcs_t);
     OFF(resmgr_io_funcs_t, read);
     OFF(resmgr_io_funcs_t, write);
+    OFF(resmgr_io_funcs_t, close_ocb);
 
     SIZE(iofunc_attr_t);          ALIGN(iofunc_attr_t);
     OFF(iofunc_attr_t, nbytes);
     SIZE(iofunc_ocb_t);           ALIGN(iofunc_ocb_t);
+    OFF(iofunc_ocb_t, attr);
     OFF(iofunc_ocb_t, offset);
 
     SIZE(resmgr_context_t);       ALIGN(resmgr_context_t);
@@ -51,5 +56,21 @@ int main(void) {
     CONST(_RESMGR_CONNECT_NFUNCS);
     CONST(_RESMGR_IO_NFUNCS);
     CONST(_RESMGR_DEFAULT);
+    CONST(EOK);
+    CONST(EIO);
+    CONST(EINVAL);
+    CONST(ENOSYS);
+
+    SIZE(i2c_addr_t);
+    SIZE(i2c_send_t);
+    OFF(i2c_send_t, len);
+    OFF(i2c_send_t, stop);
+    SIZE(i2c_sendrecv_t);
+    OFF(i2c_sendrecv_t, send_len);
+    OFF(i2c_sendrecv_t, recv_len);
+    OFF(i2c_sendrecv_t, stop);
+    CONST(I2C_ADDRFMT_7BIT);
+    CONST(DCMD_I2C_SEND);
+    CONST(DCMD_I2C_SENDRECV);
     return 0;
 }
