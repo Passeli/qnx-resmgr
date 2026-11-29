@@ -48,6 +48,9 @@ int main(void) {
     OFF(struct _io_read, type);
     OFF(struct _io_read, nbytes);
     OFF(struct _io_read, xtype);
+    SIZE(io_write_t);
+    OFF(struct _io_write, nbytes);
+    OFF(struct _io_write, xtype);
 
     CONST(_FTYPE_ANY);
     CONST(S_IFNAM);
@@ -60,6 +63,7 @@ int main(void) {
     CONST(EIO);
     CONST(EINVAL);
     CONST(ENOSYS);
+    CONST(EFBIG);
 
     SIZE(i2c_addr_t);
     SIZE(i2c_send_t);

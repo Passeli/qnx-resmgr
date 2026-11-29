@@ -45,6 +45,23 @@ pub fn reading_line(millicelsius: i32) -> String {
     format!("temperature_mC {millicelsius}\n")
 }
 
+/// A command a client writes to the served file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// `offset_mC <n>`: a calibration offset added to every later reading.
+    Offset(i32),
+}
+
+/// Parses one written command. A trailing newline, as `echo` adds, is allowed;
+/// anything else that is not a command is refused with InvalidInput.
+pub fn parse_command(data: &[u8]) -> io::Result<Command> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidInput, "expected `offset_mC <integer>`");
+    let text = std::str::from_utf8(data).map_err(|_| bad())?;
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let value = text.strip_prefix("offset_mC ").ok_or_else(bad)?;
+    value.parse().map(Command::Offset).map_err(|_| bad())
+}
+
 /// A simulated device with this register map. It reads 0 until started; then
 /// each read steps the temperature by 0.25 °C from 20.00 °C up to 25.00 °C and
 /// back down, over and over.
@@ -104,6 +121,19 @@ mod tests {
         assert_eq!(dev.read_be_i16(REG_TEMP).unwrap(), 0);
         let mut s = DemoSensor::open(&mut bus, ADDRESS).unwrap();
         assert_eq!(s.millicelsius().unwrap(), 20000);
+    }
+
+    #[test]
+    fn an_offset_command_parses_with_or_without_a_newline() {
+        assert_eq!(parse_command(b"offset_mC -500\n").unwrap(), Command::Offset(-500));
+        assert_eq!(parse_command(b"offset_mC 1250").unwrap(), Command::Offset(1250));
+    }
+
+    #[test]
+    fn anything_else_is_refused_as_invalid_input() {
+        for bad in [&b"offset_mC"[..], b"offset_mC x", b"offset_mC 1 2", b"gain 2", b"", b"\xff", b"offset_mC 99999999999"] {
+            assert_eq!(parse_command(bad).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
     }
 
     #[test]

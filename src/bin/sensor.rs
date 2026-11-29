@@ -1,5 +1,7 @@
 //! Serves the demonstration sensor's temperature as a file, `/dev/sensor0` by
 //! default: each read from the start gives one line, `temperature_mC <n>`.
+//! Writing `offset_mC <n>` to it sets a calibration offset added to later
+//! readings; any other write is refused with EINVAL.
 //!
 //! sensor --sim [--print] [path]
 //!     the simulated device: no hardware needed. `--print` prints one reading
@@ -13,11 +15,25 @@ use qnx_resmgr::sensor::{self, DemoSensor};
 use std::io;
 use std::process::exit;
 
-struct Temperature(DemoSensor<Box<dyn I2cBus>>);
+struct Temperature {
+    sensor: DemoSensor<Box<dyn I2cBus>>,
+    offset: i32,
+}
 
 impl Resource for Temperature {
     fn content(&mut self) -> io::Result<Vec<u8>> {
-        Ok(sensor::reading_line(self.0.millicelsius()?).into_bytes())
+        Ok(sensor::reading_line(self.sensor.millicelsius()?.saturating_add(self.offset)).into_bytes())
+    }
+
+    fn writable(&self) -> bool {
+        true
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        match sensor::parse_command(data)? {
+            sensor::Command::Offset(mc) => self.offset = mc,
+        }
+        Ok(())
     }
 }
 
@@ -65,7 +81,9 @@ fn main() {
     }
     let path = path.unwrap_or_else(|| "/dev/sensor0".to_owned());
 
-    let open = || -> io::Result<Temperature> { Ok(Temperature(DemoSensor::open(open_bus(sim, bus.as_deref())?, addr)?)) };
+    let open = || -> io::Result<Temperature> {
+        Ok(Temperature { sensor: DemoSensor::open(open_bus(sim, bus.as_deref())?, addr)?, offset: 0 })
+    };
     let mut temperature = open().unwrap_or_else(|e| {
         eprintln!("sensor: {e}");
         exit(1);

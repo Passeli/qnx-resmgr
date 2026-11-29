@@ -36,6 +36,9 @@ pub const IOFUNC_OCB_OFFSET: usize = 16; // off_t
 pub const RESMGR_CONTEXT_STATUS: usize = 112; // long
 pub const IO_READ_NBYTES: usize = 4; // uint32
 pub const IO_READ_XTYPE: usize = 8; // uint32
+pub const IO_WRITE_NBYTES: usize = 4; // uint32
+pub const IO_WRITE_XTYPE: usize = 8; // uint32
+pub const IO_WRITE_HEADER: usize = 16; // sizeof(io_write_t): the data follows it
 
 pub const FTYPE_ANY: c_int = 0;
 pub const S_IFNAM: u32 = 0o050000;
@@ -46,6 +49,7 @@ pub const RESMGR_IO_NFUNCS: c_uint = 33;
 pub const EOK: c_int = 0;
 pub const EIO: c_int = 5;
 pub const EINVAL: c_int = 22;
+pub const EFBIG: c_int = 27;
 pub const ENOSYS: c_int = 89;
 
 /// `resmgr_context_t`, `dispatch_t` and the message unions stay behind raw
@@ -119,6 +123,10 @@ unsafe extern "C" {
     /// `iofunc_attr_init` in C is a macro over this, passing the structure's size.
     pub fn iofunc_attr_init_sized(attr: *mut IofuncAttr, mode: u32, dattr: *mut IofuncAttr, info: *mut c_void, size: usize);
     pub fn iofunc_read_verify(ctp: Ctp, msg: *mut c_void, ocb: *mut c_void, nonblock: *mut c_int) -> c_int;
+    pub fn iofunc_write_verify(ctp: Ctp, msg: *mut c_void, ocb: *mut c_void, nonblock: *mut c_int) -> c_int;
+    /// Copies `size` bytes of the client's message from `offset`, from the
+    /// receive buffer or, past its end, from the client.
+    pub fn resmgr_msgget(ctp: Ctp, msg: *mut c_void, size: usize, offset: usize) -> isize;
     pub fn iofunc_close_ocb_default(ctp: Ctp, reserved: *mut c_void, ocb: *mut c_void) -> c_int;
     pub fn resmgr_msgwrite(ctp: Ctp, msg: *const c_void, size: usize, offset: usize) -> isize;
     /// Returns EOK or an errno value; it does not set `errno`.

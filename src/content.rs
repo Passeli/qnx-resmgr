@@ -11,6 +11,20 @@ use std::io;
 /// changes between reads never tears across two of them.
 pub trait Resource {
     fn content(&mut self) -> io::Result<Vec<u8>>;
+
+    /// Whether clients may write the file. A resource that takes writes says
+    /// so here and implements [`Resource::write`].
+    fn writable(&self) -> bool {
+        false
+    }
+
+    /// One client write, whole: each write call a client makes arrives as one
+    /// `data`, the way a setting file takes one value at a time. The offset is
+    /// not used. An error refuses the write and the client sees it.
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let _ = data;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// The snapshot of each open file, keyed by its open control block.

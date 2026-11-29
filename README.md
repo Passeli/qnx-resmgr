@@ -18,14 +18,14 @@ server.attach("/dev/sensor0", temperature)?;
 server.run()?;
 ```
 
-`cat /dev/sensor0` then prints `temperature_mC 21250`.
+`cat /dev/sensor0` then prints `temperature_mC 21250`. `echo "offset_mC -500" > /dev/sensor0` sets a calibration offset for later readings, and any other write is refused with `EINVAL`.
 
 ## What it gives a driver
 
 - **No unsafe code in the driver.** All of it sits in `src/server.rs` and `src/sys.rs`.
 - **Reads that don't tear.** Each open file keeps a snapshot, taken when it is read from offset 0. A client reading in small pieces gets one whole reading, never the start of one and the end of the next. Another client opening meanwhile gets its own.
 - **A panic is one failed read, not a dead driver.** A panic inside `content` answers that request with `EIO`, and the server goes on serving.
-- **Writes are refused.** The C library's default accepts a write and drops its data, and root isn't stopped by a read-only mode.
+- **Writes reach the driver whole, or are refused.** A resource that returns `true` from `writable()` gets each client write as one call to `write(&[u8])`, up to 4 KiB, the way a setting file takes one value. Its error is what the client's `write` returns: `InvalidInput` becomes `EINVAL`, `Unsupported` becomes `ENOSYS`, and an error carrying a QNX code keeps it. A resource that isn't writable refuses every write, root's included. The C library's default would accept the write and drop its data.
 - **I2C behind a trait.** `I2cBus` has two implementations:
   - `QnxI2c`, over a QNX I2C master such as `/dev/i2c1`, using its `DCMD_I2C_SEND` and `DCMD_I2C_SENDRECV` devctl commands;
   - `SimBus`, a simulated bus with register-file devices. A driver can be tested on any machine, with no hardware.
@@ -70,7 +70,8 @@ Copy `target/aarch64-unknown-qnx/release/{hello,sensor,layout}`, `target/probe` 
 ```sh
 ./layout-check.sh    # the Rust declarations match the C headers
 ./hello-check.sh     # /dev/hello: cat, short reads, a refused write, gone with the server
-./sensor-check.sh    # /dev/sensor0: readings change per open, short reads give one whole reading
+./sensor-check.sh    # /dev/sensor0: readings change per open, short reads give one whole reading,
+                     # an offset write shifts later readings, a bad write is refused
 ```
 
-On a Raspberry Pi 5 running QNX 8.0, all three pass. All 38 declarations match the C headers. `sensor --bus /dev/i2c1 --print`, with no device wired, fails with `EIO` from the I2C master, the way the simulated bus answers an empty address.
+On a Raspberry Pi 5 running QNX 8.0, all three pass. All 42 declarations match the C headers, and `offset_mC -100000` takes a reading of 20750 m°C to -79250. `sensor --bus /dev/i2c1 --print`, with no device wired, fails with `EIO` from the I2C master, the way the simulated bus answers an empty address.
