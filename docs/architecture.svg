@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 470" role="img" aria-label="Clients reach the Rust driver process through QNX message passing; the driver's one thread takes client requests and timer pulses in turn, and reaches the sensor through the I2C master process or a simulated bus; supervise restarts the driver when it dies.">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
+    </marker>
+  </defs>
+  <rect width="860" height="470" fill="#fff"/>
+  <g font-family="sans-serif" font-size="13" fill="#222" stroke="#555" stroke-width="1.5">
+    <!-- clients -->
+    <g fill="none">
+      <rect x="20" y="40" width="170" height="250" rx="8"/>
+      <rect x="35" y="75" width="140" height="36" rx="5"/>
+      <rect x="35" y="121" width="140" height="36" rx="5"/>
+      <rect x="35" y="167" width="140" height="36" rx="5"/>
+      <rect x="35" y="213" width="140" height="36" rx="5"/>
+    </g>
+    <g stroke="none" text-anchor="middle">
+      <text x="105" y="62" font-weight="bold">Client processes</text>
+      <text x="105" y="98">cat /dev/sensor0</text>
+      <text x="105" y="144">watch (poll)</text>
+      <text x="105" y="190">sensorctl (Rust)</text>
+      <text x="105" y="236">c_client (C)</text>
+      <text x="105" y="275" font-size="11">ordinary file calls</text>
+    </g>
+
+    <!-- message passing -->
+    <line x1="190" y1="165" x2="300" y2="165" marker-end="url(#a)" marker-start="url(#a)"/>
+    <g stroke="none" text-anchor="middle" font-size="11">
+      <text x="245" y="150">open read write</text>
+      <text x="245" y="185">devctl  notify</text>
+      <text x="245" y="200">(kernel messages)</text>
+    </g>
+
+    <!-- driver process -->
+    <g fill="none">
+      <rect x="300" y="40" width="330" height="290" rx="8" stroke-width="2.5" stroke="#1f6feb"/>
+      <rect x="320" y="80" width="290" height="70" rx="5"/>
+      <rect x="320" y="175" width="135" height="60" rx="5"/>
+      <rect x="475" y="175" width="135" height="60" rx="5"/>
+      <rect x="320" y="260" width="290" height="50" rx="5"/>
+    </g>
+    <g stroke="none" text-anchor="middle">
+      <text x="465" y="62" font-weight="bold">Driver process: sensor (Rust)</text>
+      <text x="465" y="103">Server: one thread, one channel</text>
+      <text x="465" y="121" font-size="11">all unsafe code is here and in sys.rs;</text>
+      <text x="465" y="137" font-size="11">a panic answers one request with EIO</text>
+      <text x="387" y="200">impl Resource</text>
+      <text x="387" y="218" font-size="11">content / write / devctl</text>
+      <text x="542" y="200">every(10 ms)</text>
+      <text x="542" y="218" font-size="11">timer pulses, deadlines</text>
+      <text x="465" y="282">I2cBus trait</text>
+      <text x="465" y="299" font-size="11">QnxI2c  or  SimBus (any host)</text>
+    </g>
+    <line x1="387" y1="150" x2="387" y2="175" marker-end="url(#a)"/>
+    <line x1="542" y1="175" x2="542" y2="150" marker-end="url(#a)"/>
+    <line x1="465" y1="235" x2="465" y2="260" marker-end="url(#a)"/>
+
+    <!-- supervise -->
+    <rect x="300" y="395" width="330" height="50" rx="8" fill="none" stroke-dasharray="5 4"/>
+    <g stroke="none" text-anchor="middle">
+      <text x="465" y="417">supervise</text>
+      <text x="465" y="434" font-size="11">restarts the driver when it ends; clients reconnect</text>
+    </g>
+    <line x1="465" y1="395" x2="465" y2="330" marker-end="url(#a)" stroke-dasharray="5 4"/>
+    <text x="475" y="367" stroke="none" font-size="11">spawn, wait</text>
+
+    <!-- I2C master and sensor -->
+    <g fill="none">
+      <rect x="680" y="200" width="160" height="60" rx="8"/>
+      <rect x="680" y="320" width="160" height="50" rx="8"/>
+    </g>
+    <g stroke="none" text-anchor="middle">
+      <text x="760" y="225">I2C master process</text>
+      <text x="760" y="243" font-size="11">/dev/i2c1</text>
+      <text x="760" y="350">sensor at 0x48</text>
+    </g>
+    <line x1="610" y1="285" x2="680" y2="230" marker-end="url(#a)"/>
+    <text x="652" y="282" stroke="none" font-size="11">devctl</text>
+    <line x1="760" y1="260" x2="760" y2="320" marker-end="url(#a)"/>
+    <text x="768" y="295" stroke="none" font-size="11">I2C bus</text>
+  </g>
+</svg>

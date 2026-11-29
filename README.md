@@ -26,6 +26,8 @@ period_us 10000 ticks 65 missed 0 late_min_us 253 late_max_us 310 late_mean_us 2
 
 That is a Raspberry Pi 5 at 100 Hz: no tick missed, and 57 µs from the earliest tick to the latest. The steady part, `late_min`, differed between runs: 253 µs here, about 600 µs in another. Within one run it barely moves, so it is an offset rather than jitter. That fits the timer's expiries landing on the system clock's tick, but the cause is not measured. `echo "offset_mC -500" > /dev/sensor0` sets a calibration offset for later readings, and any other write is refused with `EINVAL`.
 
+![The clients, the driver process and what it reaches](docs/architecture.svg)
+
 ## What it gives a driver
 
 - **No unsafe code in the driver.** All of it sits in `src/server.rs` and `src/sys.rs`.
@@ -64,6 +66,8 @@ That is a Raspberry Pi 5 at 100 Hz: no tick missed, and 57 µs from the earliest
 | `src/bin/supervise.rs` | starts a driver again whenever it ends |
 | `tests/c/c_client.c` | a C client of the Rust driver |
 | `tests/pi/` | checks run on the target |
+| `demo/demo.sh` | the demonstration, scene by scene |
+| `docs/architecture.svg` | the diagram above |
 
 ## The demonstration sensor
 
@@ -97,3 +101,7 @@ Copy `target/aarch64-unknown-qnx/release/{hello,sensor,layout,watch,sensorctl,su
 ```
 
 On a Raspberry Pi 5 running QNX 8.0, all six pass. All 83 declarations match the C headers, the sensor header's included. At 100 Hz, `poll` woke for 50 new readings in 487.8 ms, and 65 ticks missed no deadline, and `offset_mC -100000` takes a reading of 20750 m°C to -79250. `sensor --bus /dev/i2c1 --print`, with no device wired, fails with `EIO` from the I2C master, the way the simulated bus answers an empty address.
+
+## The demonstration
+
+`demo/demo.sh` runs the whole story on the target in nine scenes, for a recording. It checks the layout, then serves the sensor at 100 Hz under `supervise` and shows `poll` wake-ups 10 ms apart. It shows the deadline record, devctl from Rust and from C agreeing with the text file, and a refused write. Then it kills the driver mid-run while a client reads, and injects a panic into one request. Copy it beside the binaries and run it as root. `DEMO_PAUSE=0` runs it without the pauses between scenes. A dry run on the Pi passed every scene. The client went 119.9 ms without a reading across the kill.
