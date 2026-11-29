@@ -12,8 +12,8 @@
 //! Without `--rate-hz` the device is read when a client reads. With it, a
 //! timer samples it n times a second; a read gives the latest sample, a client
 //! in `poll` or `select` wakes on each new one, and `<path>-stats` gives the
-//! sampler's deadline record: `period_us`, `ticks`, `missed`, `late_max_us`,
-//! `late_mean_us`.
+//! sampler's deadline record: `period_us`, `ticks`, `missed`, `late_min_us`,
+//! `late_max_us`, `late_mean_us`.
 
 #[cfg(target_os = "qnx")]
 use qnx_resmgr::content::Resource;

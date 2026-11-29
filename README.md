@@ -18,7 +18,13 @@ server.attach("/dev/sensor0", temperature)?;
 server.run()?;
 ```
 
-`cat /dev/sensor0` then prints `temperature_mC 21250`. `echo "offset_mC -500" > /dev/sensor0` sets a calibration offset for later readings, and any other write is refused with `EINVAL`.
+`cat /dev/sensor0` then prints `temperature_mC 21250`. With `--rate-hz 100`, a timer samples the sensor 100 times a second instead, `./watch /dev/sensor0` wakes in `poll` for each new reading, and `cat /dev/sensor0-stats` gives the sampler's deadline record:
+
+```
+period_us 10000 ticks 65 missed 0 late_min_us 253 late_max_us 310 late_mean_us 258
+```
+
+That is a Raspberry Pi 5 at 100 Hz: no tick missed, and 57 µs from the earliest tick to the latest. The steady part, `late_min`, differed between runs: 253 µs here, about 600 µs in another. Within one run it barely moves, so it is an offset rather than jitter. That fits the timer's expiries landing on the system clock's tick, but the cause is not measured. `echo "offset_mC -500" > /dev/sensor0` sets a calibration offset for later readings, and any other write is refused with `EINVAL`.
 
 ## What it gives a driver
 
@@ -26,6 +32,8 @@ server.run()?;
 - **Reads that don't tear.** Each open file keeps a snapshot, taken when it is read from offset 0. A client reading in small pieces gets one whole reading, never the start of one and the end of the next. Another client opening meanwhile gets its own.
 - **A panic is one failed read, not a dead driver.** A panic inside `content` answers that request with `EIO`, and the server goes on serving.
 - **Writes reach the driver whole, or are refused.** A resource that returns `true` from `writable()` gets each client write as one call to `write(&[u8])`, up to 4 KiB, the way a setting file takes one value. Its error is what the client's `write` returns: `InvalidInput` becomes `EINVAL`, `Unsupported` becomes `ENOSYS`, and an error carrying a QNX code keeps it. A resource that isn't writable refuses every write, root's included. The C library's default would accept the write and drop its data.
+- **Fixed-rate sampling with a deadline record.** `Server::every(period, f)` runs `f` from a QNX monotonic timer. The timer's pulses arrive on the server's own channel, so ticks and client requests take turns on one thread and share state with no lock. Each tick knows how late it ran against the schedule `start + k × period`, so one late tick doesn't shift the rest. A tick a whole period late counts as a missed deadline.
+- **Clients wake for new data.** `Server::attach_live` returns a `Path`. Calling `changed()` on it wakes clients waiting in `poll` or `select`, and an open reads as ready only when it hasn't read since. A plain `attach` path is always ready, as a regular file is.
 - **I2C behind a trait.** `I2cBus` has two implementations:
   - `QnxI2c`, over a QNX I2C master such as `/dev/i2c1`, using its `DCMD_I2C_SEND` and `DCMD_I2C_SENDRECV` devctl commands;
   - `SimBus`, a simulated bus with register-file devices. A driver can be tested on any machine, with no hardware.
@@ -38,6 +46,7 @@ server.run()?;
 | Path | What it is |
 |---|---|
 | `src/content.rs` | the `Resource` trait and the per-open snapshots (any host) |
+| `src/pace.rs` | a fixed-rate tick's deadline record (any host) |
 | `src/server.rs` | the resource manager (QNX) |
 | `src/i2c.rs` | `I2cBus`, `RegisterDevice`, `SimBus`, `SimRegisters` (any host); `QnxI2c` (QNX) |
 | `src/sensor.rs` | a demonstration sensor's register map and a simulated device for it |
@@ -45,6 +54,7 @@ server.run()?;
 | `src/bin/hello.rs` | `/dev/hello`, a fixed message |
 | `src/bin/sensor.rs` | `/dev/sensor0`, the demonstration sensor, simulated or on a bus |
 | `src/bin/layout.rs` | prints the declarations for the layout check |
+| `src/bin/watch.rs` | a client that waits in `poll` for each new reading |
 | `tests/pi/` | checks run on the target |
 
 ## The demonstration sensor
@@ -65,13 +75,14 @@ cargo run --target x86_64-unknown-linux-gnu --bin sensor -- --sim --print
 
 ## On the target
 
-Copy `target/aarch64-unknown-qnx/release/{hello,sensor,layout}`, `target/probe` and `tests/pi/*.sh` to one folder, then run as root:
+Copy `target/aarch64-unknown-qnx/release/{hello,sensor,layout,watch}`, `target/probe` and `tests/pi/*.sh` to one folder, then run as root:
 
 ```sh
 ./layout-check.sh    # the Rust declarations match the C headers
 ./hello-check.sh     # /dev/hello: cat, short reads, a refused write, gone with the server
 ./sensor-check.sh    # /dev/sensor0: readings change per open, short reads give one whole reading,
                      # an offset write shifts later readings, a bad write is refused
+./sampled-check.sh   # 100 Hz from a timer: poll wakes for 50 new readings, no deadline missed
 ```
 
-On a Raspberry Pi 5 running QNX 8.0, all three pass. All 42 declarations match the C headers, and `offset_mC -100000` takes a reading of 20750 m°C to -79250. `sensor --bus /dev/i2c1 --print`, with no device wired, fails with `EIO` from the I2C master, the way the simulated bus answers an empty address.
+On a Raspberry Pi 5 running QNX 8.0, all four pass. All 62 declarations match the C headers. At 100 Hz, `poll` woke for 50 new readings in 487.8 ms, and 65 ticks missed no deadline, and `offset_mC -100000` takes a reading of 20750 m°C to -79250. `sensor --bus /dev/i2c1 --print`, with no device wired, fails with `EIO` from the I2C master, the way the simulated bus answers an empty address.

@@ -13,6 +13,9 @@ pub struct DeadlineStats {
     pub ticks: u64,
     /// Ticks that ran a whole period or more after they were due.
     pub missed: u64,
+    /// The least lateness: a steady offset, such as the timer rounding to the
+    /// system clock's tick, shows here; `late_max - late_min` is the jitter.
+    pub late_min: Duration,
     pub late_max: Duration,
     pub late_total: Duration,
 }
@@ -28,10 +31,11 @@ impl DeadlineStats {
     /// One line, as the stats file shows it.
     pub fn line(&self) -> String {
         format!(
-            "period_us {} ticks {} missed {} late_max_us {} late_mean_us {}\n",
+            "period_us {} ticks {} missed {} late_min_us {} late_max_us {} late_mean_us {}\n",
             self.period.as_micros(),
             self.ticks,
             self.missed,
+            self.late_min.as_micros(),
             self.late_max.as_micros(),
             self.late_mean().as_micros()
         )
@@ -69,6 +73,7 @@ impl Pace {
         if late >= s.period {
             s.missed += 1;
         }
+        s.late_min = if s.ticks == 1 { late } else { s.late_min.min(late) };
         s.late_max = s.late_max.max(late);
         s.late_total += late;
         Tick { index: s.ticks, late, stats: *s }
@@ -133,7 +138,19 @@ mod tests {
         let mut p = Pace::new(10 * MS, t0);
         p.tick(t0 + 12 * MS);
         p.tick(t0 + 34 * MS);
-        assert_eq!(p.stats().line(), "period_us 10000 ticks 2 missed 1 late_max_us 14000 late_mean_us 8000\n");
+        assert_eq!(p.stats().line(), "period_us 10000 ticks 2 missed 1 late_min_us 2000 late_max_us 14000 late_mean_us 8000\n");
+    }
+
+    #[test]
+    fn the_least_lateness_separates_offset_from_jitter() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(10 * MS, t0);
+        p.tick(t0 + 10 * MS + 600 * Duration::from_micros(1));
+        p.tick(t0 + 20 * MS + 650 * Duration::from_micros(1));
+        p.tick(t0 + 30 * MS + 580 * Duration::from_micros(1));
+        let s = p.stats();
+        assert_eq!(s.late_min, Duration::from_micros(580));
+        assert_eq!(s.late_max - s.late_min, Duration::from_micros(70));
     }
 
     #[test]
