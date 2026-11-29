@@ -17,6 +17,9 @@
 //!
 //! The same path answers the devctl commands of [`qnx_resmgr::proto`]: the
 //! reading as a structure, the offset, and (sampled) the deadline record.
+//!
+//! `--fault-injection` makes a written `panic` panic inside the request: the
+//! client's write fails with EIO, and the driver goes on serving.
 
 #[cfg(target_os = "qnx")]
 use qnx_resmgr::content::Resource;
@@ -27,9 +30,16 @@ use std::process::exit;
 
 type Sensor = DemoSensor<Box<dyn I2cBus>>;
 
+/// `--fault-injection`: a write of `panic` panics inside the request, to show
+/// the server answers it with EIO and goes on.
+static FAULTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Applies a written calibration offset.
 #[cfg(target_os = "qnx")]
 fn apply(offset: &mut i32, data: &[u8]) -> io::Result<()> {
+    if FAULTS.load(std::sync::atomic::Ordering::Relaxed) && data.strip_suffix(b"\n").unwrap_or(data) == b"panic" {
+        panic!("fault injection: a panic inside a write request");
+    }
     match sensor::parse_command(data)? {
         sensor::Command::Offset(mc) => *offset = mc,
     }
@@ -79,7 +89,9 @@ impl Resource for OnRead {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: sensor (--sim | --bus <i2c device> [--addr <7-bit address>]) [--rate-hz <n>] [--print] [path]");
+    eprintln!(
+        "usage: sensor (--sim | --bus <i2c device> [--addr <7-bit address>]) [--rate-hz <n>] [--fault-injection] [--print] [path]"
+    );
     exit(2);
 }
 
@@ -110,6 +122,7 @@ fn main() {
         match a.as_str() {
             "--sim" => sim = true,
             "--print" => print = true,
+            "--fault-injection" => FAULTS.store(true, std::sync::atomic::Ordering::Relaxed),
             "--bus" => bus = Some(args.next().unwrap_or_else(|| usage())),
             "--addr" => addr = args.next().as_deref().and_then(parse_addr).unwrap_or_else(|| usage()),
             "--rate-hz" => {
