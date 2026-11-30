@@ -34,7 +34,7 @@ Each of the following was checked on the Pi:
 - **The C interface by hand.** The declarations are written by hand in `src/sys.rs` instead of generated. The program `layout` prints every size, offset and constant the Rust side assumes. A small C program, compiled with `qcc` against the real QNX headers, prints the same names. A check on the target fails on any difference; all 85 match.
 - **No unsafe code in a driver.** All unsafe code sits in two files.
 - **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the I2C simulation) run 36 tests on a Linux machine.
-- **Target checks.** Seven shell checks run on the Pi as root.
+- **Target checks.** Eight shell checks run on the Pi as root.
 - **Toolchain.** QNX SDP 8.0 with the Ferrocene Rust toolchain, target `aarch64-unknown-qnx`.
 
 ## Challenges we ran into

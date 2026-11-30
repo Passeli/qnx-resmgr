@@ -60,6 +60,7 @@ That is a Raspberry Pi 5 at 100 Hz: no tick missed, and 57 µs from the earliest
 | `src/i2c.rs` | `I2cBus`, `RegisterDevice`, `SimBus`, `SimRegisters` (any host); `QnxI2c` (QNX) |
 | `src/sensor.rs` | a demonstration sensor's register map and a simulated device for it |
 | `src/sys.rs` | the C declarations (QNX) |
+| `examples/counter.rs` | the smallest useful driver: a read counter you can set |
 | `src/bin/hello.rs` | `/dev/hello`, a fixed message |
 | `src/bin/sensor.rs` | `/dev/sensor0`, the demonstration sensor, simulated or on a bus |
 | `src/bin/layout.rs` | prints the declarations for the layout check |
@@ -82,7 +83,8 @@ The QNX Software Development Platform 8.0 ships the Rust toolchain (Ferrocene), 
 ```sh
 . ~/qnx800/qnxsdp-env.sh
 cargo test --target x86_64-unknown-linux-gnu      # unit tests, on the host
-cargo build --release --target aarch64-unknown-qnx
+cargo build --release --target aarch64-unknown-qnx --bins --examples
+RUSTDOCFLAGS="-D warnings" cargo doc --target aarch64-unknown-qnx --no-deps --lib   # the API documentation
 qcc -Vgcc_ntoaarch64le -I include -o target/probe tests/layout/probe.c
 qcc -Vgcc_ntoaarch64le -I include -o target/c_client tests/c/c_client.c
 cargo run --target x86_64-unknown-linux-gnu --bin sensor -- --sim --print
@@ -90,7 +92,7 @@ cargo run --target x86_64-unknown-linux-gnu --bin sensor -- --sim --print
 
 ## On the target
 
-Copy `target/aarch64-unknown-qnx/release/{hello,sensor,layout,watch,sensorctl,supervise}`, `target/probe`, `target/c_client` and `tests/pi/*.sh` to one folder, then run as root:
+Copy `target/aarch64-unknown-qnx/release/{hello,sensor,layout,watch,sensorctl,supervise}`, `…/release/examples/counter`, `target/probe`, `target/c_client` and `tests/pi/*.sh` to one folder, then run as root:
 
 ```sh
 ./layout-check.sh    # the Rust declarations match the C headers
@@ -101,9 +103,10 @@ Copy `target/aarch64-unknown-qnx/release/{hello,sensor,layout,watch,sensorctl,su
 ./devctl-check.sh    # the typed interface from Rust and C agrees with the text file; ENOTTY elsewhere
 ./recover-check.sh   # SIGKILL mid-run: restarted, the client reconnects; a panic fails one write only
 ./access-check.sh    # mode, owner and group: who may read and write, per user (needs qnxuser and user1)
+./counter-check.sh   # the example does what its comment shows
 ```
 
-On a Raspberry Pi 5 running QNX 8.0, all seven pass. All 85 declarations match the C headers, the sensor header's included. At 100 Hz, `poll` woke for 50 new readings in 487.8 ms, and 65 ticks missed no deadline, and `offset_mC -100000` takes a reading of 20750 m°C to -79250. `sensor --bus /dev/i2c1 --print`, with no device wired, fails with `EIO` from the I2C master, the way the simulated bus answers an empty address.
+On a Raspberry Pi 5 running QNX 8.0, all eight pass. All 85 declarations match the C headers, the sensor header's included. At 100 Hz, `poll` woke for 50 new readings in 487.8 ms, and 65 ticks missed no deadline, and `offset_mC -100000` takes a reading of 20750 m°C to -79250. `sensor --bus /dev/i2c1 --print`, with no device wired, fails with `EIO` from the I2C master, the way the simulated bus answers an empty address.
 
 ## The demonstration
 
