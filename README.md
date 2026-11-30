@@ -38,6 +38,7 @@ That is a Raspberry Pi 5 at 100 Hz: no tick missed, and 57 µs from the earliest
 - **Clients wake for new data.** `Server::attach_live` returns a `Path`. Calling `changed()` on it wakes clients waiting in `poll` or `select`, and an open reads as ready only when it hasn't read since. A plain `attach` path is always ready, as a regular file is.
 - **A typed interface beside the text file.** `Resource::devctl` answers devctl commands; the C library's generic commands are answered first, and an unknown command reaches the client as `ENOTTY`. The sensor's commands are declared twice: in `src/proto.rs` for Rust, and in `include/sensor_devctl.h` for C. The layout check compiles the header on the target, so the two can't drift. The commands are `DCMD_SENSOR_READING` (a `sensor_reading_t` with the value, offset and sample sequence), `DCMD_SENSOR_SET_OFFSET` and `DCMD_SENSOR_STATS`. `client::SensorClient` and `sensorctl` use them from Rust, and `tests/c/c_client.c` uses them from C.
 - **A crashed driver comes back, and its clients carry on.** On QNX a driver is an ordinary process. Killing it takes down nothing else, and its path goes with it. `supervise -- ./sensor …` starts the driver again whenever it ends. `watch --reconnect` notices a dead driver even while waiting in `poll` (a dead server never wakes a poll), reopens the path, and goes on. On the Pi, a `SIGKILL` mid-run left the client without a reading for 118 to 120 ms over three runs: the 100 ms restart pause, the first 10 ms sample, and the driver's start. A panic inside one request is smaller still. That write fails with `EIO`, and the same driver goes on serving, with no restart.
+- **Who may open a path is set like a file's.** `Server::attach_with(path, resource, Access::mode(0o664)?.owned_by(0, gid))` serves the path with that mode, owner and group, and the C library checks every open against them. By default a path is root's to write and everyone's to read. A mode that grants writing to a resource that takes no writes is refused, as is anything beyond the permission bits. The sensor takes `--access 664:0:<gid>`, so a group of calibration tools may set the offset and everyone else may only read. On the Pi, a user outside the group gets `Permission denied` when opening for write, and the offset stays.
 - **I2C behind a trait.** `I2cBus` has two implementations:
   - `QnxI2c`, over a QNX I2C master such as `/dev/i2c1`, using its `DCMD_I2C_SEND` and `DCMD_I2C_SENDRECV` devctl commands;
   - `SimBus`, a simulated bus with register-file devices. A driver can be tested on any machine, with no hardware.
@@ -49,6 +50,7 @@ That is a Raspberry Pi 5 at 100 Hz: no tick missed, and 57 µs from the earliest
 
 | Path | What it is |
 |---|---|
+| `src/access.rs` | a path's mode, owner and group (any host) |
 | `src/content.rs` | the `Resource` trait and the per-open snapshots (any host) |
 | `src/pace.rs` | a fixed-rate tick's deadline record (any host) |
 | `src/proto.rs` | the sensor's devctl commands and structures (any host) |
@@ -98,9 +100,10 @@ Copy `target/aarch64-unknown-qnx/release/{hello,sensor,layout,watch,sensorctl,su
 ./sampled-check.sh   # 100 Hz from a timer: poll wakes for 50 new readings, no deadline missed
 ./devctl-check.sh    # the typed interface from Rust and C agrees with the text file; ENOTTY elsewhere
 ./recover-check.sh   # SIGKILL mid-run: restarted, the client reconnects; a panic fails one write only
+./access-check.sh    # mode, owner and group: who may read and write, per user (needs qnxuser and user1)
 ```
 
-On a Raspberry Pi 5 running QNX 8.0, all six pass. All 83 declarations match the C headers, the sensor header's included. At 100 Hz, `poll` woke for 50 new readings in 487.8 ms, and 65 ticks missed no deadline, and `offset_mC -100000` takes a reading of 20750 m°C to -79250. `sensor --bus /dev/i2c1 --print`, with no device wired, fails with `EIO` from the I2C master, the way the simulated bus answers an empty address.
+On a Raspberry Pi 5 running QNX 8.0, all seven pass. All 85 declarations match the C headers, the sensor header's included. At 100 Hz, `poll` woke for 50 new readings in 487.8 ms, and 65 ticks missed no deadline, and `offset_mC -100000` takes a reading of 20750 m°C to -79250. `sensor --bus /dev/i2c1 --print`, with no device wired, fails with `EIO` from the I2C master, the way the simulated bus answers an empty address.
 
 ## The demonstration
 

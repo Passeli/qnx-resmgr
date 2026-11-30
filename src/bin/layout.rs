@@ -24,6 +24,8 @@ fn main() {
         ("size", "iofunc_attr_t", size_of::<IofuncAttr>() as i64),
         ("align", "iofunc_attr_t", align_of::<IofuncAttr>() as i64),
         ("offset", "iofunc_attr_t.nbytes", IOFUNC_ATTR_NBYTES as i64),
+        ("offset", "iofunc_attr_t.uid", IOFUNC_ATTR_UID as i64),
+        ("offset", "iofunc_attr_t.gid", IOFUNC_ATTR_GID as i64),
         ("offset", "iofunc_ocb_t.attr", IOFUNC_OCB_ATTR as i64),
         ("offset", "iofunc_ocb_t.offset", IOFUNC_OCB_OFFSET as i64),
         ("offset", "resmgr_context_t.status", RESMGR_CONTEXT_STATUS as i64),

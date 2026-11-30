@@ -26,14 +26,15 @@ Each of the following was checked on the Pi:
 - **`poll` and `select` wake a client for each new sample.**
 - **A typed devctl interface, declared once for Rust and once for C.** Both declarations are checked against each other on the target. A C program reads the Rust driver.
 - **Crash recovery.** We killed the driver with `SIGKILL` mid-run: `supervise` restarted it, and the client reconnected after a 118 to 120 ms gap. A panic inside one request fails that request only, with `EIO`, and the driver keeps serving.
+- **Permissions like a file's.** A path is served with a mode, owner and group; on the Pi a user outside the writers' group gets `Permission denied`.
 - **I2C behind a trait.** The real driver uses the QNX I2C master's devctl commands. A simulated bus lets the same driver code be tested on any machine.
 
 ## How we built it
 
-- **The C interface by hand.** The declarations are written by hand in `src/sys.rs` instead of generated. The program `layout` prints every size, offset and constant the Rust side assumes. A small C program, compiled with `qcc` against the real QNX headers, prints the same names. A check on the target fails on any difference; all 83 match.
+- **The C interface by hand.** The declarations are written by hand in `src/sys.rs` instead of generated. The program `layout` prints every size, offset and constant the Rust side assumes. A small C program, compiled with `qcc` against the real QNX headers, prints the same names. A check on the target fails on any difference; all 85 match.
 - **No unsafe code in a driver.** All unsafe code sits in two files.
-- **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the I2C simulation) run 32 tests on a Linux machine.
-- **Target checks.** Six shell checks run on the Pi as root.
+- **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the I2C simulation) run 36 tests on a Linux machine.
+- **Target checks.** Seven shell checks run on the Pi as root.
 - **Toolchain.** QNX SDP 8.0 with the Ferrocene Rust toolchain, target `aarch64-unknown-qnx`.
 
 ## Challenges we ran into

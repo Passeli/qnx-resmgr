@@ -12,6 +12,7 @@
 //! - A panic in a resource or a tick ends that one request or tick, and the
 //!   server goes on.
 
+use crate::access::Access;
 use crate::content::{Resource, Snapshots};
 use crate::pace::{Pace, Tick};
 use crate::sys;
@@ -86,19 +87,36 @@ impl Server {
     /// Serves `resource` at `path` as a plain file (registering a path needs
     /// the path-space ability, so this runs as root). The path stays until the
     /// process ends.
+    /// The path is owned by root, readable by everyone, and writable by root
+    /// alone if the resource takes writes; [`Server::attach_with`] sets that.
     pub fn attach<R: Resource + 'static>(&mut self, path: &str, resource: R) -> io::Result<()> {
-        self.attach_node(path, resource, false).map(drop)
+        let access = Access::default_for(resource.writable());
+        self.attach_node(path, resource, false, access).map(drop)
+    }
+
+    /// As [`Server::attach`], with the mode, owner and group given. Every open
+    /// is checked against them, as a file's would be. A mode that grants
+    /// writing to a resource that takes no writes is refused.
+    pub fn attach_with<R: Resource + 'static>(&mut self, path: &str, resource: R, access: Access) -> io::Result<()> {
+        self.attach_node(path, resource, false, access).map(drop)
     }
 
     /// Serves `resource` at `path` as a file whose content changes; the
     /// returned [`Path`] says when it has.
     pub fn attach_live<R: Resource + 'static>(&mut self, path: &str, resource: R) -> io::Result<Path> {
-        self.attach_node(path, resource, true)
+        let access = Access::default_for(resource.writable());
+        self.attach_node(path, resource, true, access)
     }
 
-    fn attach_node<R: Resource + 'static>(&mut self, path: &str, resource: R, live: bool) -> io::Result<Path> {
+    /// As [`Server::attach_live`], with the mode, owner and group given.
+    pub fn attach_live_with<R: Resource + 'static>(&mut self, path: &str, resource: R, access: Access) -> io::Result<Path> {
+        self.attach_node(path, resource, true, access)
+    }
+
+    fn attach_node<R: Resource + 'static>(&mut self, path: &str, resource: R, live: bool, access: Access) -> io::Result<Path> {
         let cpath = CString::new(path).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let mode = if resource.writable() { 0o644 } else { 0o444 };
+        access.check_for(resource.writable())?;
+        let mode = access.permissions();
         // The C library keeps pointers to these for as long as the path is attached.
         let rattr = Box::into_raw(Box::new(sys::ResmgrAttr::zeroed()));
         let connect = Box::into_raw(Box::new(sys::ConnectFuncs::zeroed()));
@@ -128,6 +146,8 @@ impl Server {
             sys::put(io.cast(), sys::IO_FUNCS_NOTIFY, notify);
             let attr = &raw mut (*node).core.attr;
             sys::iofunc_attr_init_sized(attr, sys::S_IFNAM | mode, null_mut(), null_mut(), size_of::<sys::IofuncAttr>());
+            sys::put::<u32>(attr.cast(), sys::IOFUNC_ATTR_UID, access.uid());
+            sys::put::<u32>(attr.cast(), sys::IOFUNC_ATTR_GID, access.gid());
             if sys::resmgr_attach(self.dpp, rattr, cpath.as_ptr(), sys::FTYPE_ANY, 0, connect, io, attr.cast()) == -1 {
                 let err = io::Error::last_os_error();
                 drop(Box::from_raw(node));

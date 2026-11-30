@@ -37,6 +37,8 @@ int main(void) {
 
     SIZE(iofunc_attr_t);          ALIGN(iofunc_attr_t);
     OFF(iofunc_attr_t, nbytes);
+    OFF(iofunc_attr_t, uid);
+    OFF(iofunc_attr_t, gid);
     SIZE(iofunc_ocb_t);           ALIGN(iofunc_ocb_t);
     OFF(iofunc_ocb_t, attr);
     OFF(iofunc_ocb_t, offset);

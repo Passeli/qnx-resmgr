@@ -18,11 +18,16 @@
 //! The same path answers the devctl commands of [`qnx_resmgr::proto`]: the
 //! reading as a structure, the offset, and (sampled) the deadline record.
 //!
+//! `--access 664:0:<gid>` serves the path with that mode, owner and group, so
+//! a group of calibration tools may write the offset and everyone else only
+//! read; by default it is root's to write (0644).
+//!
 //! `--fault-injection` makes a written `panic` panic inside the request: the
 //! client's write fails with EIO, and the driver goes on serving.
 
 #[cfg(target_os = "qnx")]
 use qnx_resmgr::content::Resource;
+use qnx_resmgr::access::Access;
 use qnx_resmgr::i2c::{I2cBus, SimBus};
 use qnx_resmgr::sensor::{self, DemoSensor};
 use std::io;
@@ -90,7 +95,7 @@ impl Resource for OnRead {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sensor (--sim | --bus <i2c device> [--addr <7-bit address>]) [--rate-hz <n>] [--fault-injection] [--print] [path]"
+        "usage: sensor (--sim | --bus <i2c device> [--addr <7-bit address>]) [--rate-hz <n>] [--access <mode>[:<uid>:<gid>]] [--fault-injection] [--print] [path]"
     );
     exit(2);
 }
@@ -117,11 +122,13 @@ fn open_bus(sim: bool, bus: Option<&str>) -> io::Result<Box<dyn I2cBus>> {
 
 fn main() {
     let (mut sim, mut print, mut bus, mut addr, mut rate, mut path) = (false, false, None, sensor::ADDRESS, None, None);
+    let mut access = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--sim" => sim = true,
             "--print" => print = true,
+            "--access" => access = Some(args.next().and_then(|s| Access::parse(&s).ok()).unwrap_or_else(|| usage())),
             "--fault-injection" => FAULTS.store(true, std::sync::atomic::Ordering::Relaxed),
             "--bus" => bus = Some(args.next().unwrap_or_else(|| usage())),
             "--addr" => addr = args.next().as_deref().and_then(parse_addr).unwrap_or_else(|| usage()),
@@ -154,16 +161,16 @@ fn main() {
         }
         return;
     }
-    serve(&path, sensor, rate);
+    serve(&path, sensor, rate, access);
 }
 
 #[cfg(target_os = "qnx")]
-fn serve(path: &str, sensor: Sensor, rate: Option<u32>) {
+fn serve(path: &str, sensor: Sensor, rate: Option<u32>, access: Option<Access>) {
     let run = || -> io::Result<std::convert::Infallible> {
         let mut server = qnx_resmgr::server::Server::new()?;
         match rate {
-            None => server.attach(path, OnRead { sensor, offset: 0, reads: 0 })?,
-            Some(hz) => sampled::attach(&mut server, path, sensor, hz)?,
+            None => server.attach_with(path, OnRead { sensor, offset: 0, reads: 0 }, access.unwrap_or(Access::default_for(true)))?,
+            Some(hz) => sampled::attach(&mut server, path, sensor, hz, access.unwrap_or(Access::default_for(true)))?,
         }
         eprintln!("sensor: serving {path}{}", rate.map(|hz| format!(" at {hz} Hz")).unwrap_or_default());
         server.run()
@@ -176,7 +183,7 @@ fn serve(path: &str, sensor: Sensor, rate: Option<u32>) {
 
 #[cfg(target_os = "qnx")]
 mod sampled {
-    use super::{Sensor, apply, offset_of};
+    use super::{Access, Sensor, apply, offset_of};
     use qnx_resmgr::content::Resource;
     use qnx_resmgr::pace::DeadlineStats;
     use qnx_resmgr::proto::{self, Reading};
@@ -244,9 +251,9 @@ mod sampled {
         }
     }
 
-    pub fn attach(server: &mut Server, path: &str, mut sensor: Sensor, hz: u32) -> io::Result<()> {
+    pub fn attach(server: &mut Server, path: &str, mut sensor: Sensor, hz: u32, access: Access) -> io::Result<()> {
         let shared = Rc::new(RefCell::new(Shared::default()));
-        let live = server.attach_live(path, Latest(shared.clone()))?;
+        let live = server.attach_live_with(path, Latest(shared.clone()), access)?;
         server.attach(&format!("{path}-stats"), Stats(shared.clone()))?;
         server.every(Duration::from_secs(1) / hz, move |tick| {
             let reading = sensor.millicelsius().map_err(|e| e.to_string());
@@ -261,7 +268,7 @@ mod sampled {
 }
 
 #[cfg(not(target_os = "qnx"))]
-fn serve(_path: &str, _sensor: Sensor, _rate: Option<u32>) {
+fn serve(_path: &str, _sensor: Sensor, _rate: Option<u32>, _access: Option<Access>) {
     eprintln!("sensor: serving a path needs QNX; --print gives one reading here");
     exit(2);
 }
