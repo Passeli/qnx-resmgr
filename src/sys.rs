@@ -114,6 +114,27 @@ pub struct I2cSendRecv {
 
 pub const I2C_ADDRFMT_7BIT: u32 = 0x0002;
 
+/// `spi_cfg_t`: a device's SPI mode bits and bus speed.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SpiCfg {
+    pub mode: u32,
+    pub clock_rate: u32,
+}
+
+/// `spi_xchng_t`: the header of DCMD_SPI_DATA_XCHNG. The bytes to send follow
+/// it, and the driver writes the bytes received over them.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SpiXchng {
+    pub nbytes: u32,
+}
+
+pub const SPI_MODE_WORD_WIDTH_8: u32 = 8;
+pub const SPI_MODE_CPHA_1: u32 = 1 << 8;
+pub const SPI_MODE_CPOL_1: u32 = 1 << 9;
+pub const SPI_MODE_BODER_MSB: u32 = 1 << 10;
+
 /// `iofunc_notify_t`: the clients armed for one condition. The C library
 /// keeps the list; Rust only starts it empty and passes it back.
 #[repr(C)]
@@ -218,6 +239,8 @@ const fn dcmd(dir: u32, cmd: u32, size: usize) -> c_int {
 
 pub const DCMD_I2C_SEND: c_int = dcmd(DEVDIR_TO, 5, size_of::<I2cSend>());
 pub const DCMD_I2C_SENDRECV: c_int = dcmd(DEVDIR_TOFROM, 7, size_of::<I2cSendRecv>());
+pub const DCMD_SPI_SET_CONFIG: c_int = dcmd(DEVDIR_TO, 0x11, size_of::<SpiCfg>());
+pub const DCMD_SPI_DATA_XCHNG: c_int = dcmd(DEVDIR_TOFROM, 0x14, size_of::<SpiXchng>());
 
 unsafe extern "C" {
     pub fn dispatch_create() -> Dispatch;

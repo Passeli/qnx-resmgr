@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <devctl.h>
 #include <hw/i2c.h>
+#include <hw/io-spi.h>
 #include <time.h>
 #include <poll.h>
 #include <signal.h>
@@ -126,5 +127,16 @@ int main(void) {
     CONST(I2C_ADDRFMT_7BIT);
     CONST(DCMD_I2C_SEND);
     CONST(DCMD_I2C_SENDRECV);
+
+    SIZE(spi_cfg_t);
+    OFF(spi_cfg_t, clock_rate);
+    SIZE(spi_xchng_t);
+    OFF(spi_xchng_t, data);
+    CONST(SPI_MODE_WORD_WIDTH_8);
+    CONST(SPI_MODE_CPHA_1);
+    CONST(SPI_MODE_CPOL_1);
+    CONST(SPI_MODE_BODER_MSB);
+    CONST(DCMD_SPI_SET_CONFIG);
+    CONST(DCMD_SPI_DATA_XCHNG);
     return 0;
 }

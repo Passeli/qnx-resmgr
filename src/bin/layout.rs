@@ -95,6 +95,16 @@ fn main() {
         ("const", "I2C_ADDRFMT_7BIT", i64::from(I2C_ADDRFMT_7BIT)),
         ("const", "DCMD_I2C_SEND", i64::from(DCMD_I2C_SEND)),
         ("const", "DCMD_I2C_SENDRECV", i64::from(DCMD_I2C_SENDRECV)),
+        ("size", "spi_cfg_t", size_of::<SpiCfg>() as i64),
+        ("offset", "spi_cfg_t.clock_rate", offset_of!(SpiCfg, clock_rate) as i64),
+        ("size", "spi_xchng_t", size_of::<SpiXchng>() as i64),
+        ("offset", "spi_xchng_t.data", size_of::<SpiXchng>() as i64),
+        ("const", "SPI_MODE_WORD_WIDTH_8", i64::from(SPI_MODE_WORD_WIDTH_8)),
+        ("const", "SPI_MODE_CPHA_1", i64::from(SPI_MODE_CPHA_1)),
+        ("const", "SPI_MODE_CPOL_1", i64::from(SPI_MODE_CPOL_1)),
+        ("const", "SPI_MODE_BODER_MSB", i64::from(SPI_MODE_BODER_MSB)),
+        ("const", "DCMD_SPI_SET_CONFIG", i64::from(DCMD_SPI_SET_CONFIG)),
+        ("const", "DCMD_SPI_DATA_XCHNG", i64::from(DCMD_SPI_DATA_XCHNG)),
     ];
     for (kind, name, value) in lines {
         println!("{kind} {name} {value}");
