@@ -8,7 +8,10 @@
 //! physically right ones; a bit-banged burst gave the same wrong bytes, so it
 //! is the part's, not the SPI driver's. A 16-bit value read as two transfers
 //! could tear while the sensor updates it, so its high byte is read again
-//! after the low one, and the pair is read again if that changed.
+//! after the low one, and the pair is read again if that changed. One
+//! transfer takes about 28 µs on a Raspberry Pi 5's io-spi at 1 MHz, so a
+//! sampler sets the output rate no faster than it needs
+//! ([`Icm42688::set_rate_for`]): fewer updates land mid-read.
 //!
 //! | Register | Meaning |
 //! |---|---|
@@ -16,6 +19,7 @@
 //! | 0x1f–0x24 | acceleration x, y, z, high byte first; ±16 g = ±32768 |
 //! | 0x25–0x2a | rotation x, y, z, high byte first; ±2000 °/s = ±32768 |
 //! | 0x4e | PWR_MGMT0: 0x0f turns both sensors on in low-noise mode |
+//! | 0x4f, 0x50 | GYRO_CONFIG0, ACCEL_CONFIG0: full scale and output rate |
 //! | 0x75 | WHO_AM_I |
 
 use crate::spi::SpiBus;
@@ -25,6 +29,22 @@ pub const REG_TEMP_DATA1: u8 = 0x1d;
 pub const REG_PWR_MGMT0: u8 = 0x4e;
 pub const REG_WHO_AM_I: u8 = 0x75;
 pub const PWR_ACCEL_GYRO_LOW_NOISE: u8 = 0x0f;
+pub const REG_GYRO_CONFIG0: u8 = 0x4f;
+pub const REG_ACCEL_CONFIG0: u8 = 0x50;
+/// The tries at reading a value's high byte, low byte and high byte again
+/// with the high byte unchanged.
+pub const READ_TRIES: u32 = 8;
+/// The output rate codes of GYRO_CONFIG0 and ACCEL_CONFIG0 (full-scale bits
+/// 0) with their rates in Hz, slowest first; the power-on code is 0x06.
+pub const ODR_CODES: [(u8, f32); 7] =
+    [(0x0a, 25.0), (0x09, 50.0), (0x08, 100.0), (0x07, 200.0), (0x0f, 500.0), (0x06, 1000.0), (0x05, 2000.0)];
+
+/// The code and rate of the lowest output rate at least twice `sample_hz`,
+/// the highest for a faster sampling.
+pub fn odr_for(sample_hz: u32) -> (u8, f32) {
+    let want = 2.0 * sample_hz as f32;
+    ODR_CODES.into_iter().find(|&(_, hz)| hz >= want).unwrap_or(ODR_CODES[ODR_CODES.len() - 1])
+}
 /// The identities accepted: the ICM-42688-P's, and the part this was brought
 /// up on, which answers the same register map.
 pub const IDS: [u8; 2] = [0x47, 0x4c];
@@ -87,9 +107,20 @@ impl<B: SpiBus> Icm42688<B> {
         self.bus.transfer(&mut [reg & 0x7f, value])
     }
 
+    /// Sets both sensors' output rate to the lowest one at least twice
+    /// `sample_hz`, at the full scales the counts assume: every sample taken
+    /// that often is a new one, and fewer updates land between the reads of
+    /// a value's bytes. Returns the output rate in Hz.
+    pub fn set_rate_for(&mut self, sample_hz: u32) -> io::Result<f32> {
+        let (code, odr) = odr_for(sample_hz);
+        self.write_reg(REG_GYRO_CONFIG0, code)?;
+        self.write_reg(REG_ACCEL_CONFIG0, code)?;
+        Ok(odr)
+    }
+
     /// A 16-bit value, high byte at `reg`, read without tearing.
     pub fn read_i16(&mut self, reg: u8) -> io::Result<i16> {
-        for _ in 0..4 {
+        for _ in 0..READ_TRIES {
             let hi = self.read_reg(reg)?;
             let lo = self.read_reg(reg + 1)?;
             if self.read_reg(reg)? == hi {
@@ -225,6 +256,23 @@ mod tests {
         assert_eq!(avg.add([-1.5, -0.25, 2.0]), None);
         assert_eq!(avg.add([-1.0, 0.0, 2.0]), Some([-1.0, 0.0, 2.0]));
         assert_eq!(BiasAverage::new(0).add([3.0, 3.0, 3.0]), Some([3.0, 3.0, 3.0]));
+    }
+
+    #[test]
+    fn the_output_rate_is_the_lowest_at_least_twice_the_sampling() {
+        assert_eq!(odr_for(1), (0x0a, 25.0));
+        assert_eq!(odr_for(20), (0x09, 50.0));
+        assert_eq!(odr_for(25), (0x09, 50.0));
+        assert_eq!(odr_for(26), (0x08, 100.0));
+        assert_eq!(odr_for(100), (0x07, 200.0));
+        assert_eq!(odr_for(250), (0x0f, 500.0));
+        assert_eq!(odr_for(1000), (0x05, 2000.0));
+        assert_eq!(odr_for(5000), (0x05, 2000.0));
+        let mut sim = simulated(0x47);
+        let mut dev = Icm42688::open(&mut sim).unwrap();
+        assert_eq!(dev.set_rate_for(100).unwrap(), 200.0);
+        assert_eq!(sim.regs[usize::from(REG_GYRO_CONFIG0)], 0x07);
+        assert_eq!(sim.regs[usize::from(REG_ACCEL_CONFIG0)], 0x07);
     }
 
     #[test]

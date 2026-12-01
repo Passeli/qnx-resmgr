@@ -11,8 +11,9 @@
 //! - `--print`: print five samples and exit instead of serving.
 //! - `--rate-hz <n>`: a timer samples the sensor n times a second. A read gives
 //!   the latest sample, a client in `poll` or `select` wakes on each new one,
-//!   and `<path>-stats` gives the sampler's deadline record. Without it, each
-//!   read takes a fresh sample.
+//!   and `<path>-stats` gives the sampler's deadline record. The sensor's own
+//!   output rate is set to the lowest at least 2n. Without it, each read takes
+//!   a fresh sample.
 //! - `--access <mode>[:<uid>:<gid>]`: the path's mode, owner and group.
 //! - `--fault-injection`: a written `panic` panics inside the request; the
 //!   client's write fails with EIO, and the driver goes on serving.
@@ -109,7 +110,13 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_millis(50));
         for _ in 0..5 {
             match imu.sample() {
-                Ok(s) => print!("{}", s.line()),
+                // a reader of the output that went away ends the run quietly
+                Ok(s) => {
+                    use std::io::Write;
+                    if write!(io::stdout(), "{}", s.line()).is_err() {
+                        exit(0);
+                    }
+                }
                 Err(e) => {
                     eprintln!("imu: {e}");
                     exit(1);
@@ -233,8 +240,15 @@ mod serve {
         }
     }
 
-    pub fn run(imu: Imu, a: Args) {
+    pub fn run(mut imu: Imu, a: Args) {
         let id = imu.id();
+        let odr = match a.rate.map(|hz| imu.set_rate_for(hz)).transpose() {
+            Ok(odr) => odr,
+            Err(e) => {
+                eprintln!("imu: setting the output rate: {e}");
+                std::process::exit(1);
+            }
+        };
         let access = a.access.unwrap_or(Access::default_for(true));
         let state = Rc::new(RefCell::new(State {
             imu,
@@ -284,7 +298,8 @@ mod serve {
                     })?;
                 }
             }
-            eprintln!("imu: serving {path} (identity {id:#04x}){}", a.rate.map(|hz| format!(" at {hz} Hz")).unwrap_or_default());
+            let at = a.rate.zip(odr).map(|(hz, odr)| format!(" at {hz} Hz, the sensor's output at {odr} Hz"));
+            eprintln!("imu: serving {path} (identity {id:#04x}){}", at.unwrap_or_default());
             server.run()
         };
         // serve() only ever returns an error
