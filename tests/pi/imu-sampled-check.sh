@@ -63,6 +63,15 @@ echo "$st" | grep -q " missed 0 " && ok "zeroing held up no tick (missed 0)" || 
 if echo spin > /dev/imu0 2>/dev/null; then bad "an unknown command was accepted"; else ok "an unknown command is refused"; fi
 echo reset_gyro > /dev/imu0
 
+# a sensor that resets (as on a brief loss of power) comes back with its
+# sensors off and its output still: the driver must see that and turn it on
+echo sensor_reset > /dev/imu0 && ok "the sensor was reset under the driver" || bad "sensor_reset was refused"
+sleep 0.3
+grep -q "has not changed for 3 ticks .*turning it on again" imu-supervise.err \
+    && ok "the driver saw the sensor's output stop" || bad "the driver did not report the stopped sensor"
+./watch --count 20 --timeout-ms 1000 /dev/imu0 > imu-reset-watch.out 2>&1 \
+    && ok "after the reset, poll woke for 20 new samples" || { bad "after the reset: $(tail -1 imu-reset-watch.out)"; }
+
 # killed mid-run: supervise brings it back, the client reconnects
 ./watch --reconnect --count 100 --timeout-ms 3000 /dev/imu0 > imu-recover.out 2>&1 &
 w=$!

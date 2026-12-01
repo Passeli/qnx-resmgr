@@ -15,6 +15,7 @@
 //!
 //! | Register | Meaning |
 //! |---|---|
+//! | 0x11 | DEVICE_CONFIG: 0x01 resets the part |
 //! | 0x1d–0x1e | temperature: raw / 132.48 + 25 °C |
 //! | 0x1f–0x24 | acceleration x, y, z, high byte first; ±16 g = ±32768 |
 //! | 0x25–0x2a | rotation x, y, z, high byte first; ±2000 °/s = ±32768 |
@@ -25,6 +26,8 @@
 use crate::spi::SpiBus;
 use std::io;
 
+pub const REG_DEVICE_CONFIG: u8 = 0x11;
+pub const SOFT_RESET: u8 = 0x01;
 pub const REG_TEMP_DATA1: u8 = 0x1d;
 pub const REG_PWR_MGMT0: u8 = 0x4e;
 pub const REG_WHO_AM_I: u8 = 0x75;
@@ -77,8 +80,9 @@ pub struct Icm42688<B> {
 }
 
 impl<B: SpiBus> Icm42688<B> {
-    /// Checks the identity register and turns the accelerometer and gyroscope
-    /// on. The first sample is ready about 50 ms later.
+    /// Checks the identity register, resets the part to its power-on state
+    /// (1 kHz output) and turns the accelerometer and gyroscope on. The first
+    /// sample is ready about 50 ms later.
     pub fn open(bus: B) -> io::Result<Self> {
         let mut dev = Icm42688 { bus, id: 0 };
         dev.id = dev.read_reg(REG_WHO_AM_I)?;
@@ -88,8 +92,26 @@ impl<B: SpiBus> Icm42688<B> {
                 format!("identity {:#04x}, expected one of {:#04x} or {:#04x}", dev.id, IDS[0], IDS[1]),
             ));
         }
-        dev.write_reg(REG_PWR_MGMT0, PWR_ACCEL_GYRO_LOW_NOISE)?;
+        // from the power-on state, whatever an earlier user of the part set
+        dev.soft_reset()?;
+        dev.power_on()?;
         Ok(dev)
+    }
+
+    /// Resets the part as a loss of power would: every register to its
+    /// power-on value, the sensors off. The part takes no access for 1 ms.
+    pub fn soft_reset(&mut self) -> io::Result<()> {
+        self.write_reg(REG_DEVICE_CONFIG, SOFT_RESET)?;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        Ok(())
+    }
+
+    /// Turns the accelerometer and gyroscope on in low-noise mode, then
+    /// waits out the 200 µs in which the part takes no register writes.
+    pub fn power_on(&mut self) -> io::Result<()> {
+        self.write_reg(REG_PWR_MGMT0, PWR_ACCEL_GYRO_LOW_NOISE)?;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        Ok(())
     }
 
     /// What the identity register read.
@@ -276,12 +298,22 @@ mod tests {
     }
 
     #[test]
+    fn a_soft_reset_and_power_on_write_their_registers() {
+        let mut sim = simulated(0x47);
+        let mut dev = Icm42688::open(&mut sim).unwrap();
+        dev.soft_reset().unwrap();
+        dev.power_on().unwrap();
+        assert_eq!(sim.regs[usize::from(REG_DEVICE_CONFIG)], SOFT_RESET);
+        assert_eq!(sim.regs[usize::from(REG_PWR_MGMT0)], PWR_ACCEL_GYRO_LOW_NOISE);
+    }
+
+    #[test]
     fn every_register_goes_in_its_own_transfer() {
         let mut sim = simulated(0x47);
         let mut dev = Icm42688::open(&mut sim).unwrap();
         dev.sample().unwrap();
-        // identity, power, then 7 values of 3 transfers each
-        assert_eq!(sim.transfers(), 2 + 7 * 3);
+        // identity, reset, power, then 7 values of 3 transfers each
+        assert_eq!(sim.transfers(), 3 + 7 * 3);
     }
 
     #[test]

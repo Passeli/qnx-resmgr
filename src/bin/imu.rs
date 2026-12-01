@@ -16,7 +16,9 @@
 //!   a fresh sample.
 //! - `--access <mode>[:<uid>:<gid>]`: the path's mode, owner and group.
 //! - `--fault-injection`: a written `panic` panics inside the request; the
-//!   client's write fails with EIO, and the driver goes on serving.
+//!   client's write fails with EIO, and the driver goes on serving. A written
+//!   `sensor_reset` resets the sensor as a loss of power would; sampled, the
+//!   driver sees its output stop and turns it on again.
 //!
 //! Writing `zero_gyro` makes the mean rotation rate the gyroscope's bias,
 //! taken off every later sample: sampled, over the next 50 ticks, so the
@@ -147,6 +149,8 @@ mod serve {
     /// otherwise.
     const ZERO_TICKS: u32 = 50;
     const ZERO_READS: u32 = 16;
+    /// The ticks in a row with one reading that mark a stopped sensor.
+    const FROZEN_TICKS: u32 = 3;
 
     /// The driver's state. The server has one thread, so the sampler's tick
     /// and the paths share it without a lock.
@@ -164,6 +168,9 @@ mod serve {
         stats: DeadlineStats,
         /// The ticks whose read of the sensor failed.
         read_errors: u64,
+        /// The last sampled reading, and the ticks since that gave it again.
+        previous: Option<Sample>,
+        unchanged: u32,
         faults: bool,
     }
 
@@ -185,6 +192,29 @@ mod serve {
         fn sample(&mut self) -> io::Result<Sample> {
             Ok(self.raw()?.less_bias(self.bias))
         }
+
+        /// Passes a sampled reading on unless the sensor has stopped: its
+        /// output rate is at least twice the sampling, and noise moves the
+        /// low bits of every update, so a running sensor never gives the same
+        /// reading on FROZEN_TICKS ticks in a row. A part that reset (a
+        /// brief loss of power, say) comes back with its sensors off; it is
+        /// turned on again and its rate set again.
+        fn watch_frozen(&mut self, raw: Sample, tick: u64, hz: u32) -> io::Result<Sample> {
+            if self.previous != Some(raw) {
+                self.previous = Some(raw);
+                self.unchanged = 0;
+                return Ok(raw);
+            }
+            self.unchanged += 1;
+            if self.unchanged >= FROZEN_TICKS {
+                self.unchanged = 0;
+                let pwr = self.imu.read_reg(icm42688::REG_PWR_MGMT0)?;
+                eprintln!("imu: tick {tick}: the sensor's output has not changed for {FROZEN_TICKS} ticks (PWR_MGMT0 reads {pwr:#04x}); turning it on again");
+                self.imu.power_on()?;
+                self.imu.set_rate_for(hz)?;
+            }
+            Err(io::Error::other("the sensor's output did not change since the last tick"))
+        }
     }
 
     struct ImuPath(Rc<RefCell<State>>);
@@ -200,6 +230,9 @@ mod serve {
             let mut s = self.0.borrow_mut();
             if s.faults && data.strip_suffix(b"\n").unwrap_or(data) == b"panic" {
                 panic!("fault injection: a panic inside a write request");
+            }
+            if s.faults && data.strip_suffix(b"\n").unwrap_or(data) == b"sensor_reset" {
+                return s.imu.soft_reset();
             }
             match icm42688::parse_command(data)? {
                 Command::ZeroGyro if s.sampled => s.zeroing = Some(BiasAverage::new(ZERO_TICKS)),
@@ -259,6 +292,8 @@ mod serve {
             sequence: 0,
             stats: DeadlineStats::default(),
             read_errors: 0,
+            previous: None,
+            unchanged: 0,
             faults: a.faults,
         }));
         let path = a.path.as_str();
@@ -274,7 +309,7 @@ mod serve {
                         let mut guard = shared.borrow_mut();
                         let s = &mut *guard;
                         s.stats = tick.stats;
-                        let raw = match s.imu.sample() {
+                        let raw = match s.imu.sample().and_then(|raw| s.watch_frozen(raw, tick.index, hz)) {
                             Ok(raw) => raw,
                             Err(e) => {
                                 // A failed read keeps the last good sample for the
