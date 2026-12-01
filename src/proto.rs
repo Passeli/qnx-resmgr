@@ -9,6 +9,7 @@
 //! | `DCMD_SENSOR_READING` | from the driver | [`Reading`] |
 //! | `DCMD_SENSOR_SET_OFFSET` | to the driver | `i32`, the calibration offset in m°C |
 //! | `DCMD_SENSOR_STATS` | from the driver | [`Stats`] (a sampled sensor only) |
+//! | `DCMD_IMU_SAMPLE` | from the driver | [`ImuSample`] (the IMU driver) |
 
 use crate::pace::DeadlineStats;
 
@@ -54,11 +55,28 @@ pub struct Stats {
     pub reserved: u32,
 }
 
-const _: () = assert!(size_of::<Reading>() == 16 && size_of::<Stats>() == 32);
+/// `imu_sample_t`: one IMU sample in integer units.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImuSample {
+    /// The temperature in m°C.
+    pub temp_mc: i32,
+    /// Acceleration x, y, z in µg.
+    pub accel_ug: [i32; 3],
+    /// Rotation rate x, y, z in m°/s, with the gyroscope's bias taken off.
+    pub gyro_mdps: [i32; 3],
+    pub reserved: u32,
+    /// Which sample this is: the tick index for a sampled IMU, a count of
+    /// reads otherwise.
+    pub sequence: u64,
+}
+
+const _: () = assert!(size_of::<Reading>() == 16 && size_of::<Stats>() == 32 && size_of::<ImuSample>() == 40);
 
 pub const DCMD_SENSOR_READING: i32 = dcmd(DEVDIR_FROM, 0x50, size_of::<Reading>());
 pub const DCMD_SENSOR_SET_OFFSET: i32 = dcmd(DEVDIR_TO, 0x51, size_of::<i32>());
 pub const DCMD_SENSOR_STATS: i32 = dcmd(DEVDIR_FROM, 0x52, size_of::<Stats>());
+pub const DCMD_IMU_SAMPLE: i32 = dcmd(DEVDIR_FROM, 0x53, size_of::<ImuSample>());
 
 fn take<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
     b[at..at + N].try_into().expect("the caller checked the length")
@@ -119,6 +137,44 @@ impl Stats {
     }
 }
 
+impl ImuSample {
+    /// A sample in physical units, rounded to the integer units.
+    pub fn of(s: &crate::icm42688::Sample, sequence: u64) -> Self {
+        let r = |v: f32, scale: f32| (v * scale).round() as i32;
+        ImuSample {
+            temp_mc: r(s.temp_c, 1000.0),
+            accel_ug: s.accel_g.map(|v| r(v, 1e6)),
+            gyro_mdps: s.gyro_dps.map(|v| r(v, 1000.0)),
+            reserved: 0,
+            sequence,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(size_of::<Self>());
+        b.extend_from_slice(&self.temp_mc.to_ne_bytes());
+        for v in self.accel_ug.iter().chain(&self.gyro_mdps) {
+            b.extend_from_slice(&v.to_ne_bytes());
+        }
+        b.extend_from_slice(&self.reserved.to_ne_bytes());
+        b.extend_from_slice(&self.sequence.to_ne_bytes());
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        (b.len() == size_of::<Self>()).then(|| {
+            let i = |at: usize| i32::from_ne_bytes(take(b, at));
+            ImuSample {
+                temp_mc: i(0),
+                accel_ug: [i(4), i(8), i(12)],
+                gyro_mdps: [i(16), i(20), i(24)],
+                reserved: u32::from_ne_bytes(take(b, 28)),
+                sequence: u64::from_ne_bytes(take(b, 32)),
+            }
+        })
+    }
+}
+
 /// The offset `DCMD_SENSOR_SET_OFFSET` carries.
 pub fn decode_offset(b: &[u8]) -> Option<i32> {
     (b.len() == size_of::<i32>()).then(|| i32::from_ne_bytes(take(b, 0)))
@@ -151,6 +207,21 @@ mod tests {
     }
 
     #[test]
+    fn an_imu_sample_encodes_as_its_c_structure() {
+        let s = ImuSample { temp_mc: 21_940, accel_ug: [-48_800, 23_400, 1_014_200], gyro_mdps: [-980, 0, -240], reserved: 0, sequence: 77 };
+        assert_eq!(s.encode(), memory_of(&s));
+        assert_eq!(ImuSample::decode(&s.encode()), Some(s));
+        assert_eq!(ImuSample::decode(&[0; 39]), None);
+    }
+
+    #[test]
+    fn an_imu_sample_from_physical_units() {
+        let p = crate::icm42688::Sample { temp_c: 21.94, accel_g: [-0.0488, 0.0234, 1.0142], gyro_dps: [-0.98, 0.0, -0.24] };
+        let s = ImuSample::of(&p, 5);
+        assert_eq!((s.temp_mc, s.accel_ug, s.gyro_mdps, s.sequence), (21_940, [-48_800, 23_400, 1_014_200], [-980, 0, -240], 5));
+    }
+
+    #[test]
     fn wrong_lengths_do_not_decode() {
         assert_eq!(Reading::decode(&[0; 15]), None);
         assert_eq!(Stats::decode(&[0; 33]), None);
@@ -163,6 +234,7 @@ mod tests {
         assert_eq!(DCMD_SENSOR_READING.cast_unsigned(), 0x4010_0550);
         assert_eq!(DCMD_SENSOR_SET_OFFSET.cast_unsigned(), 0x8004_0551);
         assert_eq!(DCMD_SENSOR_STATS.cast_unsigned(), 0x4020_0552);
+        assert_eq!(DCMD_IMU_SAMPLE.cast_unsigned(), 0x4028_0553);
         assert!(sends_data(DCMD_SENSOR_SET_OFFSET));
         assert!(!sends_data(DCMD_SENSOR_READING) && !sends_data(DCMD_SENSOR_STATS));
     }

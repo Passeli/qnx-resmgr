@@ -1,6 +1,7 @@
 //! The sensor driver's devctl interface from the command line.
 //!
 //! sensorctl <path> reading        prints `millicelsius <n> offset_mc <n> sequence <n>`
+//! sensorctl <path> imu            prints `temp_mc <n> accel_ug <x y z> gyro_mdps <x y z> sequence <n>`
 //! sensorctl <path> stats          prints the deadline record (a sampled sensor)
 //! sensorctl <path> offset <mc>    sets the calibration offset
 //!
@@ -13,7 +14,7 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: sensorctl <path> (reading | stats | offset <millicelsius>)");
+        eprintln!("usage: sensorctl <path> (reading | imu | stats | offset <millicelsius>)");
         exit(2);
     };
     let (Some(path), Some(what)) = (args.first(), args.get(1)) else { usage() };
@@ -25,6 +26,11 @@ fn main() {
         ("reading", None) => client
             .reading()
             .map(|r| println!("millicelsius {} offset_mc {} sequence {}", r.millicelsius, r.offset_mc, r.sequence)),
+        ("imu", None) => client.imu().map(|s| {
+            let [ax, ay, az] = s.accel_ug;
+            let [gx, gy, gz] = s.gyro_mdps;
+            println!("temp_mc {} accel_ug {ax} {ay} {az} gyro_mdps {gx} {gy} {gz} sequence {}", s.temp_mc, s.sequence)
+        }),
         ("stats", None) => client.stats().map(|s| {
             println!(
                 "period_us {} ticks {} missed {} late_min_us {} late_max_us {} late_mean_us {}",

@@ -113,6 +113,61 @@ impl<B: SpiBus> Icm42688<B> {
     }
 }
 
+impl Sample {
+    /// The sample with a gyroscope bias taken off.
+    pub fn less_bias(mut self, bias: [f32; 3]) -> Sample {
+        for (g, b) in self.gyro_dps.iter_mut().zip(bias) {
+            *g -= b;
+        }
+        self
+    }
+}
+
+/// The gyroscope's bias as the mean of `want` samples: one sample's noise
+/// would stay in the bias otherwise.
+#[derive(Clone, Copy, Debug)]
+pub struct BiasAverage {
+    sum: [f32; 3],
+    n: u32,
+    want: u32,
+}
+
+impl BiasAverage {
+    pub fn new(want: u32) -> Self {
+        BiasAverage { sum: [0.0; 3], n: 0, want: want.max(1) }
+    }
+
+    /// Adds one sample's rotation rate; the mean once `want` are in.
+    pub fn add(&mut self, gyro_dps: [f32; 3]) -> Option<[f32; 3]> {
+        for (s, g) in self.sum.iter_mut().zip(gyro_dps) {
+            *s += g;
+        }
+        self.n += 1;
+        (self.n >= self.want).then(|| self.sum.map(|s| s / self.n as f32))
+    }
+}
+
+/// A command a client writes to the served file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// `zero_gyro`: the mean rotation rate over the next samples becomes the
+    /// gyroscope's bias, taken off every later sample. Write it with the
+    /// board still.
+    ZeroGyro,
+    /// `reset_gyro`: no bias.
+    ResetGyro,
+}
+
+/// Parses one written command. A trailing newline, as `echo` adds, is
+/// allowed; anything else is refused with InvalidInput.
+pub fn parse_command(data: &[u8]) -> io::Result<Command> {
+    match data.strip_suffix(b"\n").unwrap_or(data) {
+        b"zero_gyro" => Ok(Command::ZeroGyro),
+        b"reset_gyro" => Ok(Command::ResetGyro),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "expected `zero_gyro` or `reset_gyro`")),
+    }
+}
+
 /// A simulated ICM-42688 at rest, lying flat: 1 g on z, no rotation, 25 °C.
 pub fn simulated(id: u8) -> crate::spi::SimSpiRegisters {
     let mut r = [0u8; 128];
@@ -151,6 +206,25 @@ mod tests {
         assert_eq!(s.accel_g, [-0.5, 0.0, 1.0]);
         assert!((s.gyro_dps[0] - 10.0).abs() < 1e-4);
         assert_eq!(s.line(), "temp_c 22.50 accel_g -0.5000 0.0000 1.0000 gyro_dps 10.00 0.00 0.00\n");
+    }
+
+    #[test]
+    fn commands_parse_and_the_bias_comes_off() {
+        assert_eq!(parse_command(b"zero_gyro\n").unwrap(), Command::ZeroGyro);
+        assert_eq!(parse_command(b"reset_gyro").unwrap(), Command::ResetGyro);
+        assert_eq!(parse_command(b"zero").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let s = Sample { temp_c: 22.0, accel_g: [0.0, 0.0, 1.0], gyro_dps: [-1.0, 0.5, 2.0] };
+        assert_eq!(s.less_bias([-1.0, 0.5, 2.0]).gyro_dps, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn the_bias_is_the_mean_once_all_samples_are_in() {
+        let mut avg = BiasAverage::new(4);
+        assert_eq!(avg.add([-1.0, 0.0, 2.0]), None);
+        assert_eq!(avg.add([-0.5, 0.25, 2.0]), None);
+        assert_eq!(avg.add([-1.5, -0.25, 2.0]), None);
+        assert_eq!(avg.add([-1.0, 0.0, 2.0]), Some([-1.0, 0.0, 2.0]));
+        assert_eq!(BiasAverage::new(0).add([3.0, 3.0, 3.0]), Some([3.0, 3.0, 3.0]));
     }
 
     #[test]

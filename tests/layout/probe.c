@@ -115,6 +115,11 @@ int main(void) {
     CONST(DCMD_SENSOR_READING);
     CONST(DCMD_SENSOR_SET_OFFSET);
     CONST(DCMD_SENSOR_STATS);
+    SIZE(imu_sample_t);
+    OFF(imu_sample_t, accel_ug);
+    OFF(imu_sample_t, gyro_mdps);
+    OFF(imu_sample_t, sequence);
+    CONST(DCMD_IMU_SAMPLE);
 
     SIZE(i2c_addr_t);
     SIZE(i2c_send_t);

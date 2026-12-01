@@ -5,7 +5,7 @@
 
 #[cfg(target_os = "qnx")]
 fn main() {
-    use qnx_resmgr::proto::{DCMD_SENSOR_READING, DCMD_SENSOR_SET_OFFSET, DCMD_SENSOR_STATS, Reading, Stats};
+    use qnx_resmgr::proto::{DCMD_IMU_SAMPLE, DCMD_SENSOR_READING, DCMD_SENSOR_SET_OFFSET, DCMD_SENSOR_STATS, ImuSample, Reading, Stats};
     use qnx_resmgr::sys::*;
     use std::mem::offset_of;
 
@@ -92,6 +92,11 @@ fn main() {
         ("const", "DCMD_SENSOR_READING", i64::from(DCMD_SENSOR_READING)),
         ("const", "DCMD_SENSOR_SET_OFFSET", i64::from(DCMD_SENSOR_SET_OFFSET)),
         ("const", "DCMD_SENSOR_STATS", i64::from(DCMD_SENSOR_STATS)),
+        ("size", "imu_sample_t", size_of::<ImuSample>() as i64),
+        ("offset", "imu_sample_t.accel_ug", offset_of!(ImuSample, accel_ug) as i64),
+        ("offset", "imu_sample_t.gyro_mdps", offset_of!(ImuSample, gyro_mdps) as i64),
+        ("offset", "imu_sample_t.sequence", offset_of!(ImuSample, sequence) as i64),
+        ("const", "DCMD_IMU_SAMPLE", i64::from(DCMD_IMU_SAMPLE)),
         ("const", "I2C_ADDRFMT_7BIT", i64::from(I2C_ADDRFMT_7BIT)),
         ("const", "DCMD_I2C_SEND", i64::from(DCMD_I2C_SEND)),
         ("const", "DCMD_I2C_SENDRECV", i64::from(DCMD_I2C_SENDRECV)),

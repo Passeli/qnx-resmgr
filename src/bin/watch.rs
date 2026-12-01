@@ -23,6 +23,16 @@ fn main() {
     use std::thread::sleep;
     use std::time::{Duration, Instant};
 
+    // A reader of the output that went away (`watch … | head`) ends the
+    // client quietly instead of panicking in println.
+    macro_rules! out {
+        ($($t:tt)*) => {{
+            use std::io::Write;
+            if writeln!(io::stdout(), $($t)*).is_err() {
+                exit(0);
+            }
+        }};
+    }
     let usage = || -> ! {
         eprintln!("usage: watch [--count <n>] [--timeout-ms <ms>] [--reconnect] <path>");
         exit(2);
@@ -82,11 +92,11 @@ fn main() {
         match got {
             Ok(Some(line)) => {
                 if let Some(from) = gap_from.take() {
-                    println!("watch: reconnected; no reading for {:.1} ms", from.elapsed().as_secs_f64() * 1000.0);
+                    out!("watch: reconnected; no reading for {:.1} ms", from.elapsed().as_secs_f64() * 1000.0);
                     last.clear();
                 }
                 i += 1;
-                println!("{:>9.3} ms  {line}", start.elapsed().as_secs_f64() * 1000.0);
+                out!("{:>9.3} ms  {line}", start.elapsed().as_secs_f64() * 1000.0);
                 if line == last {
                     fail(format!("woken with the same reading again: {line}"));
                 }
@@ -99,7 +109,7 @@ fn main() {
             Err(e) => {
                 // the gap runs from the last good reading, not from when the loss was noticed
                 let from = *gap_from.get_or_insert(waiting_since);
-                println!("watch: {path} went away ({e}); reopening");
+                out!("watch: {path} went away ({e}); reopening");
                 // reopen until the server is back, within the timeout
                 loop {
                     if from.elapsed() > timeout {
@@ -115,7 +125,7 @@ fn main() {
             }
         }
     }
-    println!("watch: {count} readings in {:.1} ms, each new", start.elapsed().as_secs_f64() * 1000.0);
+    out!("watch: {count} readings in {:.1} ms, each new", start.elapsed().as_secs_f64() * 1000.0);
 }
 
 #[cfg(not(target_os = "qnx"))]

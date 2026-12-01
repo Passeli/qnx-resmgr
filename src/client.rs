@@ -36,6 +36,13 @@ impl SensorClient {
         self.call(proto::DCMD_SENSOR_SET_OFFSET, &mut millicelsius.to_ne_bytes())
     }
 
+    /// The IMU driver's sample.
+    pub fn imu(&self) -> io::Result<proto::ImuSample> {
+        let mut buf = [0u8; size_of::<proto::ImuSample>()];
+        self.call(proto::DCMD_IMU_SAMPLE, &mut buf)?;
+        proto::ImuSample::decode(&buf).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+    }
+
     pub fn stats(&self) -> io::Result<Stats> {
         let mut buf = [0u8; size_of::<Stats>()];
         self.call(proto::DCMD_SENSOR_STATS, &mut buf)?;

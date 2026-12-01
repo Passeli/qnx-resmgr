@@ -8,37 +8,40 @@ On QNX a device driver is an ordinary process: it registers a path such as `/dev
 
 ## What it does
 
-`qnx-resmgr` is a Rust crate for writing QNX 8.0 resource managers in safe Rust, with an I2C layer for the sensors behind them. A driver is a type implementing one trait:
+`qnx-resmgr` is a Rust crate for writing QNX 8.0 resource managers in safe Rust, with I2C and SPI layers for the sensors behind them. Its showcase is a real sensor: a 6-axis IMU (TDK ICM-42688) on the Raspberry Pi 5's SPI bus, served as `/dev/imu0`. A driver is a type implementing one trait:
 
 ```rust
-impl Resource for Temperature {
+impl Resource for Imu {
     fn content(&mut self) -> io::Result<Vec<u8>> {
-        Ok(sensor::reading_line(self.0.millicelsius()?).into_bytes())
+        Ok(self.0.sample()?.line().into_bytes())
     }
 }
 ```
 
+`cat /dev/imu0` gives `temp_c 23.60 accel_g -0.0586 0.0156 1.0112 gyro_dps -1.04 -0.12 0.00`: the board lying flat, 1 g on z.
+
 Each of the following was checked on the Pi:
 
 - **Reads that don't tear.** Each open keeps its own snapshot, so a client reading in small pieces gets one whole reading.
-- **Writes arrive whole, or are refused with the reason.** For example, `EINVAL` for a bad setting.
-- **Fixed-rate sampling from a QNX timer, with a deadline record.** At 100 Hz, no deadline was missed.
+- **Writes arrive whole, or are refused with the reason.** `echo zero_gyro > /dev/imu0` calibrates the gyroscope; a bad command gets `EINVAL`.
+- **Fixed-rate sampling from a QNX timer, with a deadline record.** The IMU at 100 Hz missed no deadline, with 99 to 139 µs of lateness.
 - **`poll` and `select` wake a client for each new sample.**
-- **A typed devctl interface, declared once for Rust and once for C.** Both declarations are checked against each other on the target. A C program reads the Rust driver.
-- **Crash recovery.** We killed the driver with `SIGKILL` mid-run: `supervise` restarted it, and the client reconnected after a 118 to 120 ms gap. A panic inside one request fails that request only, with `EIO`, and the driver keeps serving.
+- **A typed devctl interface, declared once for Rust and once for C.** Both declarations are checked against each other on the target. A C program reads the IMU from the Rust driver.
+- **Crash recovery.** We killed the IMU driver with `SIGKILL` mid-run: `supervise` restarted it, and the client reconnected after a 115 to 120 ms gap. A panic inside one request fails that request only, with `EIO`, and the driver keeps serving.
 - **Permissions like a file's.** A path is served with a mode, owner and group; on the Pi a user outside the writers' group gets `Permission denied`.
-- **I2C behind a trait.** The real driver uses the QNX I2C master's devctl commands. A simulated bus lets the same driver code be tested on any machine.
+- **I2C and SPI behind traits.** The real buses use the QNX I2C master's and io-spi's devctl commands. Simulated devices let the same driver code be tested on any machine.
 
 ## How we built it
 
-- **The C interface by hand.** The declarations are written by hand in `src/sys.rs` instead of generated. The program `layout` prints every size, offset and constant the Rust side assumes. A small C program, compiled with `qcc` against the real QNX headers, prints the same names. A check on the target fails on any difference; all 85 match.
+- **The C interface by hand.** The declarations are written by hand in `src/sys.rs` instead of generated. The program `layout` prints every size, offset and constant the Rust side assumes. A small C program, compiled with `qcc` against the real QNX headers, prints the same names. A check on the target fails on any difference; all 100 match.
 - **No unsafe code in a driver.** All unsafe code sits in two files.
-- **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the I2C simulation) run 36 tests on a Linux machine.
-- **Target checks.** Eight shell checks run on the Pi as root.
+- **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the I2C and SPI simulations, the IMU driver against a simulated IMU) run 47 tests on a Linux machine.
+- **Target checks.** Ten shell checks run on the Pi as root, two of them on the real IMU.
 - **Toolchain.** QNX SDP 8.0 with the Ferrocene Rust toolchain, target `aarch64-unknown-qnx`.
 
 ## Challenges we ran into
 
+- **The sensor wasn't what its label said.** The IMU board never answered on I2C: a scan of every address, through QNX's driver and by driving the pins in software, found nothing. Its maker's page calls it an SPI board. On SPI it answered, but with an identity of `0x4c` where the ICM-42688-P has `0x47`. Its multi-byte reads returned bytes that differ from the same registers read one at a time. Driving SPI in software gave the same wrong bytes, which cleared QNX's SPI driver. The driver now reads one register per transfer and re-reads a value's high byte so a sample can't tear.
 - **Finding a dead driver.** A `poll` on a dead driver's connection never returns ready; it only times out. The client therefore touches the connection between short polls to notice that the driver is gone.
 - **Timer pulses.** We put them on the server's own channel, so ticks and client requests take turns on one thread and share state without a lock.
 - **The C library's write default.** `iofunc`'s default handler for a write accepts it and drops the data. The crate refuses writes unless the resource opts in.
@@ -55,10 +58,10 @@ Each of the following was checked on the Pi:
 
 ## What's next
 
-- **A real sensor.** Its register map is a new type over the same `RegisterDevice` trait.
+- **The IMU's full rate.** It samples at 1 kHz; the driver reads it at up to 1000 Hz one register at a time. Its FIFO would cut the transfers.
 - **Threaded servers.**
 - **More iofunc messages:** directories and `mmap`.
 
 ## Built with
 
-Rust (Ferrocene), QNX SDP 8.0, QNX Neutrino 8.0, Raspberry Pi 5, C (`qcc`).
+Rust (Ferrocene), QNX SDP 8.0, QNX Neutrino 8.0, Raspberry Pi 5, TDK ICM-42688 IMU (Sysrox SRX-IMU00-DEV), C (`qcc`).

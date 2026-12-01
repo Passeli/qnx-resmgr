@@ -1,27 +1,62 @@
-//! Serves an ICM-42688 IMU as a file, `/dev/imu0` by default: a read from the
-//! start gives one fresh sample,
+//! Serves an ICM-42688 IMU as a file, `/dev/imu0` by default. A read from the
+//! start gives one line,
 //! `temp_c <t> accel_g <x> <y> <z> gyro_dps <x> <y> <z>`.
 //!
-//! imu [--spi /dev/io-spi/spi0/dev0] [--hz 1000000] [--print] [path]
-//!     `--print` prints five samples and exits instead of serving.
-//! imu --sim [--print] [path]
+//! imu [--spi /dev/io-spi/spi0/dev0] [--hz 1000000] [options] [path]
+//!     the sensor on a QNX io-spi device.
+//! imu --sim [options] [path]
 //!     a simulated sensor at rest: no hardware needed.
+//!
+//! Options:
+//! - `--print`: print five samples and exit instead of serving.
+//! - `--rate-hz <n>`: a timer samples the sensor n times a second. A read gives
+//!   the latest sample, a client in `poll` or `select` wakes on each new one,
+//!   and `<path>-stats` gives the sampler's deadline record. Without it, each
+//!   read takes a fresh sample.
+//! - `--access <mode>[:<uid>:<gid>]`: the path's mode, owner and group.
+//! - `--fault-injection`: a written `panic` panics inside the request; the
+//!   client's write fails with EIO, and the driver goes on serving.
+//!
+//! Writing `zero_gyro` makes the mean rotation rate the gyroscope's bias,
+//! taken off every later sample: sampled, over the next 50 ticks, so the
+//! timer is never held up; otherwise over 16 fresh samples at once. Write it
+//! with the board still. `reset_gyro` clears the bias. A restarted driver
+//! starts with none. The path also answers the devctl commands
+//! `DCMD_IMU_SAMPLE` and, sampled, `DCMD_SENSOR_STATS` of
+//! [`qnx_resmgr::proto`].
 
+use qnx_resmgr::access::Access;
 use qnx_resmgr::icm42688::{self, Icm42688};
 use qnx_resmgr::spi::SpiBus;
 use std::io;
 use std::process::exit;
 
+type Imu = Icm42688<Box<dyn SpiBus>>;
+
+// Off QNX only --print runs, so the serving options go unread.
+#[cfg_attr(not(target_os = "qnx"), allow(dead_code))]
 struct Args {
     spi: String,
     hz: u32,
     sim: bool,
     print: bool,
+    rate: Option<u32>,
+    access: Option<Access>,
+    faults: bool,
     path: String,
 }
 
 fn args() -> Args {
-    let mut a = Args { spi: "/dev/io-spi/spi0/dev0".into(), hz: 1_000_000, sim: false, print: false, path: "/dev/imu0".into() };
+    let mut a = Args {
+        spi: "/dev/io-spi/spi0/dev0".into(),
+        hz: 1_000_000,
+        sim: false,
+        print: false,
+        rate: None,
+        access: None,
+        faults: false,
+        path: "/dev/imu0".into(),
+    };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -29,6 +64,11 @@ fn args() -> Args {
             "--hz" => a.hz = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--sim" => a.sim = true,
             "--print" => a.print = true,
+            "--rate-hz" => {
+                a.rate = Some(it.next().and_then(|v| v.parse().ok()).filter(|n| (1..=1000).contains(n)).unwrap_or_else(|| usage()))
+            }
+            "--access" => a.access = Some(it.next().and_then(|s| Access::parse(&s).ok()).unwrap_or_else(|| usage())),
+            "--fault-injection" => a.faults = true,
             p if !p.starts_with('-') => a.path = p.into(),
             _ => usage(),
         }
@@ -37,7 +77,9 @@ fn args() -> Args {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: imu [--spi <io-spi device>] [--hz <clock>] [--sim] [--print] [path]");
+    eprintln!(
+        "usage: imu [--spi <io-spi device>] [--hz <clock>] [--sim] [--print] [--rate-hz <1-1000>] [--access <mode>[:<uid>:<gid>]] [--fault-injection] [path]"
+    );
     exit(2);
 }
 
@@ -77,36 +119,185 @@ fn main() {
         }
         return;
     }
-    serve(imu, &a.path);
+    serve::run(imu, a);
 }
 
 #[cfg(target_os = "qnx")]
-fn serve(imu: Icm42688<Box<dyn SpiBus>>, path: &str) {
+mod serve {
+    use super::{Args, Imu};
+    use qnx_resmgr::access::Access;
     use qnx_resmgr::content::Resource;
+    use qnx_resmgr::icm42688::{self, BiasAverage, Command, Sample};
+    use qnx_resmgr::pace::DeadlineStats;
+    use qnx_resmgr::proto::{self, ImuSample};
     use qnx_resmgr::server::Server;
+    use std::cell::RefCell;
+    use std::io;
+    use std::rc::Rc;
+    use std::time::Duration;
 
-    struct Imu(Icm42688<Box<dyn SpiBus>>);
-    impl Resource for Imu {
-        fn content(&mut self) -> io::Result<Vec<u8>> {
-            Ok(self.0.sample()?.line().into_bytes())
+    /// The samples a `zero_gyro` averages: ticks when sampled, fresh reads
+    /// otherwise.
+    const ZERO_TICKS: u32 = 50;
+    const ZERO_READS: u32 = 16;
+
+    /// The driver's state. The server has one thread, so the sampler's tick
+    /// and the paths share it without a lock.
+    struct State {
+        imu: Imu,
+        /// Set when a timer samples; each read then gives the latest sample.
+        sampled: bool,
+        /// The latest sample, before the bias comes off.
+        latest: Option<Result<Sample, String>>,
+        bias: [f32; 3],
+        /// A `zero_gyro` the sampler's ticks are still averaging.
+        zeroing: Option<BiasAverage>,
+        /// The tick that took `latest` when sampled, a count of reads otherwise.
+        sequence: u64,
+        stats: DeadlineStats,
+        /// The ticks whose read of the sensor failed.
+        read_errors: u64,
+        faults: bool,
+    }
+
+    impl State {
+        /// The sample a read gives, before the bias: the latest one when
+        /// sampled, a fresh one otherwise.
+        fn raw(&mut self) -> io::Result<Sample> {
+            if !self.sampled {
+                self.sequence += 1;
+                return self.imu.sample();
+            }
+            match &self.latest {
+                None => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Some(Ok(s)) => Ok(*s),
+                Some(Err(e)) => Err(io::Error::other(e.clone())),
+            }
+        }
+
+        fn sample(&mut self) -> io::Result<Sample> {
+            Ok(self.raw()?.less_bias(self.bias))
         }
     }
 
-    let id = imu.id();
-    let run = || -> io::Result<std::convert::Infallible> {
-        let mut server = Server::new()?;
-        server.attach(path, Imu(imu))?;
-        eprintln!("imu: serving {path} (identity {id:#04x})");
-        server.run()
-    };
-    // run() only ever returns an error
-    let Err(e) = run();
-    eprintln!("imu: {path}: {e}");
-    exit(1);
+    struct ImuPath(Rc<RefCell<State>>);
+
+    impl Resource for ImuPath {
+        fn content(&mut self) -> io::Result<Vec<u8>> {
+            Ok(self.0.borrow_mut().sample()?.line().into_bytes())
+        }
+        fn writable(&self) -> bool {
+            true
+        }
+        fn write(&mut self, data: &[u8]) -> io::Result<()> {
+            let mut s = self.0.borrow_mut();
+            if s.faults && data.strip_suffix(b"\n").unwrap_or(data) == b"panic" {
+                panic!("fault injection: a panic inside a write request");
+            }
+            match icm42688::parse_command(data)? {
+                Command::ZeroGyro if s.sampled => s.zeroing = Some(BiasAverage::new(ZERO_TICKS)),
+                Command::ZeroGyro => {
+                    let mut avg = BiasAverage::new(ZERO_READS);
+                    loop {
+                        if let Some(bias) = avg.add(s.imu.sample()?.gyro_dps) {
+                            s.bias = bias;
+                            break;
+                        }
+                    }
+                }
+                Command::ResetGyro => {
+                    s.bias = [0.0; 3];
+                    s.zeroing = None;
+                }
+            }
+            Ok(())
+        }
+        fn devctl(&mut self, dcmd: i32, _input: &[u8]) -> io::Result<Vec<u8>> {
+            let mut s = self.0.borrow_mut();
+            match dcmd {
+                proto::DCMD_IMU_SAMPLE => {
+                    let sample = s.sample()?;
+                    Ok(ImuSample::of(&sample, s.sequence).encode())
+                }
+                proto::DCMD_SENSOR_STATS if s.sampled => Ok(proto::Stats::of(&s.stats).encode()),
+                _ => Err(io::Error::from(io::ErrorKind::Unsupported)),
+            }
+        }
+    }
+
+    struct StatsPath(Rc<RefCell<State>>);
+
+    impl Resource for StatsPath {
+        fn content(&mut self) -> io::Result<Vec<u8>> {
+            Ok(self.0.borrow().stats.line().into_bytes())
+        }
+    }
+
+    pub fn run(imu: Imu, a: Args) {
+        let id = imu.id();
+        let access = a.access.unwrap_or(Access::default_for(true));
+        let state = Rc::new(RefCell::new(State {
+            imu,
+            sampled: a.rate.is_some(),
+            latest: None,
+            bias: [0.0; 3],
+            zeroing: None,
+            sequence: 0,
+            stats: DeadlineStats::default(),
+            read_errors: 0,
+            faults: a.faults,
+        }));
+        let path = a.path.as_str();
+        let serve = || -> io::Result<std::convert::Infallible> {
+            let mut server = Server::new()?;
+            match a.rate {
+                None => server.attach_with(path, ImuPath(state.clone()), access)?,
+                Some(hz) => {
+                    let live = server.attach_live_with(path, ImuPath(state.clone()), access)?;
+                    server.attach(&format!("{path}-stats"), StatsPath(state.clone()))?;
+                    let shared = state.clone();
+                    server.every(Duration::from_secs(1) / hz, move |tick| {
+                        let mut guard = shared.borrow_mut();
+                        let s = &mut *guard;
+                        s.stats = tick.stats;
+                        let raw = match s.imu.sample() {
+                            Ok(raw) => raw,
+                            Err(e) => {
+                                // A failed read keeps the last good sample for the
+                                // readers; only a driver with none serves the error.
+                                s.read_errors += 1;
+                                eprintln!("imu: tick {}: {e} ({} failed reads so far)", tick.index, s.read_errors);
+                                if !matches!(s.latest, Some(Ok(_))) {
+                                    s.latest = Some(Err(e.to_string()));
+                                }
+                                return;
+                            }
+                        };
+                        if let Some(bias) = s.zeroing.as_mut().and_then(|avg| avg.add(raw.gyro_dps)) {
+                            s.bias = bias;
+                            s.zeroing = None;
+                        }
+                        s.latest = Some(Ok(raw));
+                        s.sequence = tick.index;
+                        drop(guard);
+                        live.changed();
+                    })?;
+                }
+            }
+            eprintln!("imu: serving {path} (identity {id:#04x}){}", a.rate.map(|hz| format!(" at {hz} Hz")).unwrap_or_default());
+            server.run()
+        };
+        // serve() only ever returns an error
+        let Err(e) = serve();
+        eprintln!("imu: {path}: {e}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(not(target_os = "qnx"))]
-fn serve(_: Icm42688<Box<dyn SpiBus>>, _: &str) {
-    eprintln!("imu: serving needs QNX; use --print");
-    exit(2);
+mod serve {
+    pub fn run(_: super::Imu, _: super::Args) {
+        eprintln!("imu: serving needs QNX; use --print");
+        std::process::exit(2);
+    }
 }

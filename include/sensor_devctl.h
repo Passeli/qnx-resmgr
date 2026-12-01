@@ -28,8 +28,17 @@ typedef struct {
     uint32_t reserved;
 } sensor_stats_t;
 
+typedef struct {
+    int32_t  temp_mc;       /* the temperature in m°C */
+    int32_t  accel_ug[3];   /* acceleration x, y, z in µg */
+    int32_t  gyro_mdps[3];  /* rotation rate x, y, z in m°/s, the gyroscope's bias taken off */
+    uint32_t reserved;
+    uint64_t sequence;      /* the tick index for a sampled IMU, a count of reads otherwise */
+} imu_sample_t;
+
 #define DCMD_SENSOR_READING     __DIOF(_DCMD_MISC, 0x50, sensor_reading_t)
 #define DCMD_SENSOR_SET_OFFSET  __DIOT(_DCMD_MISC, 0x51, int32_t)
 #define DCMD_SENSOR_STATS       __DIOF(_DCMD_MISC, 0x52, sensor_stats_t)  /* a sampled sensor only */
+#define DCMD_IMU_SAMPLE         __DIOF(_DCMD_MISC, 0x53, imu_sample_t)    /* the IMU driver */
 
 #endif
