@@ -11,7 +11,6 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <devctl.h>
-#include <hw/i2c.h>
 #include <hw/io-spi.h>
 #include <time.h>
 #include <poll.h>
@@ -120,18 +119,6 @@ int main(void) {
     OFF(imu_sample_t, gyro_mdps);
     OFF(imu_sample_t, sequence);
     CONST(DCMD_IMU_SAMPLE);
-
-    SIZE(i2c_addr_t);
-    SIZE(i2c_send_t);
-    OFF(i2c_send_t, len);
-    OFF(i2c_send_t, stop);
-    SIZE(i2c_sendrecv_t);
-    OFF(i2c_sendrecv_t, send_len);
-    OFF(i2c_sendrecv_t, recv_len);
-    OFF(i2c_sendrecv_t, stop);
-    CONST(I2C_ADDRFMT_7BIT);
-    CONST(DCMD_I2C_SEND);
-    CONST(DCMD_I2C_SENDRECV);
 
     SIZE(spi_cfg_t);
     OFF(spi_cfg_t, clock_rate);

@@ -6,8 +6,11 @@
 //! sensor --sim [--rate-hz <n>] [--print] [path]
 //!     the simulated device: no hardware needed. `--print` prints one reading
 //!     and exits instead of serving, on any host.
-//! sensor --bus /dev/i2c1 [--addr 0x48] [--rate-hz <n>] [--print] [path]
-//!     a device on a QNX I2C master.
+//! sensor --spi <io-spi device> [--hz 1000000] [--rate-hz <n>] [--print] [path]
+//!     a device with this register map on a QNX io-spi device, in SPI mode 0.
+//!     No such part has been wired: only the simulated device is checked. Do
+//!     not give it the IMU's device; the identity check refuses it before
+//!     anything is written, but it is no place to test.
 //!
 //! Without `--rate-hz` the device is read when a client reads. With it, a
 //! timer samples it n times a second; a read gives the latest sample, a client
@@ -28,12 +31,12 @@
 #[cfg(target_os = "qnx")]
 use qnx_resmgr::content::Resource;
 use qnx_resmgr::access::Access;
-use qnx_resmgr::i2c::{I2cBus, SimBus};
+use qnx_resmgr::spi::SpiBus;
 use qnx_resmgr::sensor::{self, DemoSensor};
 use std::io;
 use std::process::exit;
 
-type Sensor = DemoSensor<Box<dyn I2cBus>>;
+type Sensor = DemoSensor<Box<dyn SpiBus>>;
 
 /// `--fault-injection`: a write of `panic` panics inside the request, to show
 /// the server answers it with EIO and goes on.
@@ -95,33 +98,30 @@ impl Resource for OnRead {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sensor (--sim | --bus <i2c device> [--addr <7-bit address>]) [--rate-hz <n>] [--access <mode>[:<uid>:<gid>]] [--fault-injection] [--print] [path]"
+        "usage: sensor (--sim | --spi <io-spi device> [--hz <clock>]) [--rate-hz <n>] [--access <mode>[:<uid>:<gid>]] [--fault-injection] [--print] [path]"
     );
     exit(2);
 }
 
-fn parse_addr(s: &str) -> Option<u8> {
-    let s = s.strip_prefix("0x").unwrap_or(s);
-    u8::from_str_radix(s, 16).ok()
-}
-
-fn open_bus(sim: bool, bus: Option<&str>) -> io::Result<Box<dyn I2cBus>> {
+fn open_bus(sim: bool, spi: Option<&str>, hz: u32) -> io::Result<Box<dyn SpiBus>> {
     if sim {
-        return Ok(Box::new(SimBus::default().with(sensor::ADDRESS, sensor::simulated())));
+        return Ok(Box::new(sensor::simulated()));
     }
-    let Some(path) = bus else { usage() };
+    let Some(path) = spi else { usage() };
     #[cfg(target_os = "qnx")]
     {
-        Ok(Box::new(qnx_resmgr::i2c::QnxI2c::open(path)?))
+        use qnx_resmgr::spi::{Mode, QnxSpi};
+        Ok(Box::new(QnxSpi::open(path, Mode::Mode0, hz)?))
     }
     #[cfg(not(target_os = "qnx"))]
     {
-        Err(io::Error::new(io::ErrorKind::Unsupported, format!("{path}: an I2C master is reached on QNX only; use --sim")))
+        let _ = hz;
+        Err(io::Error::new(io::ErrorKind::Unsupported, format!("{path}: an SPI device is reached on QNX only; use --sim")))
     }
 }
 
 fn main() {
-    let (mut sim, mut print, mut bus, mut addr, mut rate, mut path) = (false, false, None, sensor::ADDRESS, None, None);
+    let (mut sim, mut print, mut spi, mut hz, mut rate, mut path) = (false, false, None, 1_000_000, None, None);
     let mut access = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -130,8 +130,8 @@ fn main() {
             "--print" => print = true,
             "--access" => access = Some(args.next().and_then(|s| Access::parse(&s).ok()).unwrap_or_else(|| usage())),
             "--fault-injection" => FAULTS.store(true, std::sync::atomic::Ordering::Relaxed),
-            "--bus" => bus = Some(args.next().unwrap_or_else(|| usage())),
-            "--addr" => addr = args.next().as_deref().and_then(parse_addr).unwrap_or_else(|| usage()),
+            "--spi" => spi = Some(args.next().unwrap_or_else(|| usage())),
+            "--hz" => hz = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--rate-hz" => {
                 rate = Some(args.next().and_then(|s| s.parse::<u32>().ok()).filter(|&n| (1..=10_000).contains(&n)).unwrap_or_else(|| usage()))
             }
@@ -140,12 +140,12 @@ fn main() {
             _ => usage(),
         }
     }
-    if sim == bus.is_some() {
+    if sim == spi.is_some() {
         usage();
     }
     let path = path.unwrap_or_else(|| "/dev/sensor0".to_owned());
 
-    let open = || -> io::Result<Sensor> { DemoSensor::open(open_bus(sim, bus.as_deref())?, addr) };
+    let open = || -> io::Result<Sensor> { DemoSensor::open(open_bus(sim, spi.as_deref(), hz)?) };
     let mut sensor = open().unwrap_or_else(|e| {
         eprintln!("sensor: {e}");
         exit(1);

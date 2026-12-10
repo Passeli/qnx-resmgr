@@ -8,7 +8,7 @@ On QNX a device driver is an ordinary process: it registers a path such as `/dev
 
 ## What it does
 
-`qnx-resmgr` is a Rust crate for writing QNX 8.0 resource managers in safe Rust, with I2C and SPI layers for the sensors behind them. Its showcase is a real sensor: a 6-axis IMU (TDK ICM-42688) on the Raspberry Pi 5's SPI bus, served as `/dev/imu0`. A driver is a type implementing one trait:
+`qnx-resmgr` is a Rust crate for writing QNX 8.0 resource managers in safe Rust, with an SPI layer for the sensors behind them. Its showcase is a real sensor: a 6-axis IMU (TDK ICM-42688) on the Raspberry Pi 5's SPI bus, served as `/dev/imu0`. A driver is a type implementing one trait:
 
 ```rust
 impl Resource for Imu {
@@ -29,13 +29,13 @@ Each of the following was checked on the Pi:
 - **A typed devctl interface, declared once for Rust and once for C.** Both declarations are checked against each other on the target. A C program reads the IMU from the Rust driver.
 - **Crash recovery.** We killed the IMU driver with `SIGKILL` mid-run: `supervise` restarted it, and the client reconnected after a 115 to 120 ms gap. A panic inside one request fails that request only, with `EIO`, and the driver keeps serving.
 - **Permissions like a file's.** A path is served with a mode, owner and group; on the Pi a user outside the writers' group gets `Permission denied`.
-- **I2C and SPI behind traits.** The real buses use the QNX I2C master's and io-spi's devctl commands. Simulated devices let the same driver code be tested on any machine.
+- **SPI behind a trait.** The real bus uses io-spi's devctl commands. A simulated register device lets the same driver code be tested on any machine.
 
 ## How we built it
 
-- **The C interface by hand.** The declarations are written by hand in `src/sys.rs` instead of generated. The program `layout` prints every size, offset and constant the Rust side assumes. A small C program, compiled with `qcc` against the real QNX headers, prints the same names. A check on the target fails on any difference; all 100 match.
+- **The C interface by hand.** The declarations are written by hand in `src/sys.rs` instead of generated. The program `layout` prints every size, offset and constant the Rust side assumes. A small C program, compiled with `qcc` against the real QNX headers, prints the same names. A check on the target fails on any difference; all 89 match.
 - **No unsafe code in a driver.** All unsafe code sits in two files.
-- **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the I2C and SPI simulations, the IMU driver against a simulated IMU) run 47 tests on a Linux machine.
+- **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the SPI simulation, the IMU driver against a simulated IMU) run 42 tests on a Linux machine.
 - **Target checks.** Ten shell checks run on the Pi as root, two of them on the real IMU.
 - **Toolchain.** QNX SDP 8.0 with the Ferrocene Rust toolchain, target `aarch64-unknown-qnx`.
 

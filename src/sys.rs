@@ -1,5 +1,5 @@
 //! The parts of the QNX 8.0 C API this crate calls, declared by hand: the
-//! resource-manager library and the I2C master's devctl commands. Structures
+//! resource-manager library and io-spi's devctl commands. Structures
 //! the C library fills in are opaque byte blocks of the C size and alignment;
 //! the fields Rust touches are read and written at their C offsets. Every
 //! size, offset and constant here is printed by the `layout` binary and
@@ -83,36 +83,6 @@ pub type Dispatch = *mut c_void;
 /// The shape of the I/O handlers this crate installs: read, write and close_ocb
 /// all take the context, one pointer and the open control block.
 pub type IoHandler = unsafe extern "C" fn(ctp: Ctp, msg: *mut c_void, ocb: *mut c_void) -> c_int;
-
-/// `i2c_addr_t`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct I2cAddr {
-    pub addr: u32,
-    pub fmt: u32,
-}
-
-/// `i2c_send_t`: the header of DCMD_I2C_SEND; the bytes to send follow it.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct I2cSend {
-    pub slave: I2cAddr,
-    pub len: u32,
-    pub stop: u32,
-}
-
-/// `i2c_sendrecv_t`: the header of DCMD_I2C_SENDRECV. The bytes to send follow
-/// it, and the driver writes the bytes received over them.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct I2cSendRecv {
-    pub slave: I2cAddr,
-    pub send_len: u32,
-    pub recv_len: u32,
-    pub stop: u32,
-}
-
-pub const I2C_ADDRFMT_7BIT: u32 = 0x0002;
 
 /// `spi_cfg_t`: a device's SPI mode bits and bus speed.
 #[repr(C)]
@@ -237,8 +207,6 @@ const fn dcmd(dir: u32, cmd: u32, size: usize) -> c_int {
     (((size as u32) << 16) + (DCMD_MISC << 8) + cmd + dir).cast_signed()
 }
 
-pub const DCMD_I2C_SEND: c_int = dcmd(DEVDIR_TO, 5, size_of::<I2cSend>());
-pub const DCMD_I2C_SENDRECV: c_int = dcmd(DEVDIR_TOFROM, 7, size_of::<I2cSendRecv>());
 pub const DCMD_SPI_SET_CONFIG: c_int = dcmd(DEVDIR_TO, 0x11, size_of::<SpiCfg>());
 pub const DCMD_SPI_DATA_XCHNG: c_int = dcmd(DEVDIR_TOFROM, 0x14, size_of::<SpiXchng>());
 

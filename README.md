@@ -1,6 +1,6 @@
 # qnx-resmgr
 
-Resource managers for QNX 8.0 in safe Rust, I2C and SPI layers for the device drivers behind them, and a driver for a real sensor: a 6-axis IMU on SPI.
+Resource managers for QNX 8.0 in safe Rust, an SPI layer for the device drivers behind them, and a driver for a real sensor: a 6-axis IMU on SPI.
 
 On QNX, a driver is a process that registers a path (`/dev/imu0`) and answers the open, read and write messages that clients' ordinary file calls send it. The C library for this, `iofunc` and `resmgr`, works through function tables, opaque structures and offsets. This crate wraps it, so that a driver in Rust is a type with one method:
 
@@ -45,12 +45,7 @@ That is a Raspberry Pi 5 at 100 Hz: no tick missed, and 40 µs from the earliest
 - **A typed interface beside the text file.** `Resource::devctl` answers devctl commands; the C library's generic commands are answered first, and an unknown command reaches the client as `ENOTTY`. The commands are declared twice: in `src/proto.rs` for Rust, and in `include/sensor_devctl.h` for C. The layout check compiles the header on the target, so the two can't drift. `DCMD_IMU_SAMPLE` gives an `imu_sample_t`: temperature in m°C, acceleration in µg, rotation in m°/s and the sample's tick. `DCMD_SENSOR_STATS` gives the deadline record, and the demonstration sensor has `DCMD_SENSOR_READING` and `DCMD_SENSOR_SET_OFFSET`. `client::SensorClient` and `sensorctl` use them from Rust, and `tests/c/c_client.c` uses them from C.
 - **A crashed driver comes back, and its clients carry on.** On QNX a driver is an ordinary process. Killing it takes down nothing else, and its path goes with it. `supervise -- ./imu …` starts the driver again whenever it ends. `watch --reconnect` notices a dead driver even while waiting in `poll` (a dead server never wakes a poll), reopens the path, and goes on. On the Pi, a `SIGKILL` mid-run left the client without a sample for 115 to 120 ms over seven runs, three on the IMU: the 100 ms restart pause, the first 10 ms sample, and the driver's start. A panic inside one request is smaller still. That write fails with `EIO`, and the same driver goes on serving, with no restart.
 - **Who may open a path is set like a file's.** `Server::attach_with(path, resource, Access::mode(0o664)?.owned_by(0, gid))` serves the path with that mode, owner and group, and the C library checks every open against them. By default a path is root's to write and everyone's to read. A mode that grants writing to a resource that takes no writes is refused, as is anything beyond the permission bits. The sensor takes `--access 664:0:<gid>`, so a group of calibration tools may set the offset and everyone else may only read. On the Pi, a user outside the group gets `Permission denied` when opening for write, and the offset stays.
-- **I2C behind a trait.** `I2cBus` has two implementations:
-  - `QnxI2c`, over a QNX I2C master such as `/dev/i2c1`, using its `DCMD_I2C_SEND` and `DCMD_I2C_SENDRECV` devctl commands;
-  - `SimBus`, a simulated bus with register-file devices. A driver can be tested on any machine, with no hardware.
-  
-  `RegisterDevice` adds the register access most sensors use.
-- **SPI behind a trait.** `SpiBus` is one full-duplex transfer. `QnxSpi` drives a QNX io-spi device such as `/dev/io-spi/spi0/dev0` through `DCMD_SPI_SET_CONFIG` and `DCMD_SPI_DATA_XCHNG`, in the SPI mode and clock the driver asks for. `SimSpiRegisters` is a simulated register device for tests on any machine.
+- **SPI behind a trait.** `SpiBus` is one full-duplex transfer. `QnxSpi` drives a QNX io-spi device such as `/dev/io-spi/spi0/dev0` through `DCMD_SPI_SET_CONFIG` and `DCMD_SPI_DATA_XCHNG`, in the SPI mode and clock the driver asks for. `SimSpiRegisters` is a simulated register device, so a driver can be tested on any machine, with no hardware.
 - **Every hand-written C layout is checked on the target.** `src/sys.rs` declares the C structures by hand: sizes, offsets and constants. The `layout` binary prints all of them, `tests/layout/probe.c` prints the same names from the C headers, and `tests/pi/layout-check.sh` fails on any difference.
 
 ## Layout
@@ -64,15 +59,14 @@ That is a Raspberry Pi 5 at 100 Hz: no tick missed, and 40 µs from the earliest
 | `src/client.rs` | `SensorClient`, the devctl interface from Rust (QNX) |
 | `include/sensor_devctl.h` | the same commands for C |
 | `src/server.rs` | the resource manager (QNX) |
-| `src/i2c.rs` | `I2cBus`, `RegisterDevice`, `SimBus`, `SimRegisters` (any host); `QnxI2c` (QNX) |
 | `src/spi.rs` | `SpiBus`, `SimSpiRegisters` (any host); `QnxSpi` (QNX) |
 | `src/icm42688.rs` | the ICM-42688 IMU driver, its calibration and a simulated IMU (any host) |
-| `src/sensor.rs` | a demonstration sensor's register map and a simulated device for it |
+| `src/sensor.rs` | a demonstration sensor's register map on SPI and a simulated device for it (any host) |
 | `src/sys.rs` | the C declarations (QNX) |
 | `examples/counter.rs` | the smallest useful driver: a read counter you can set |
 | `src/bin/hello.rs` | `/dev/hello`, a fixed message |
 | `src/bin/imu.rs` | `/dev/imu0`, the IMU on SPI or simulated |
-| `src/bin/sensor.rs` | `/dev/sensor0`, the demonstration sensor, simulated or on a bus |
+| `src/bin/sensor.rs` | `/dev/sensor0`, the demonstration sensor, simulated or on SPI |
 | `src/bin/layout.rs` | prints the declarations for the layout check |
 | `src/bin/watch.rs` | a client that waits in `poll` for each new reading |
 | `src/bin/sensorctl.rs` | an IMU sample, a reading, stats and offset through devctl |
@@ -90,7 +84,7 @@ The part reads `0x47` from its identity register, as an ICM-42688-P should. Duri
 
 So the driver reads a sample as one burst of all 14 data registers. It reads bursts until two in a row agree, so a sample updating mid-read can't tear it: a still sample takes two transfers, where reading one register at a time took 21. It accepts only `0x47`. If the identity is wrong or scatters, reboot the Pi, which restarted the part here.
 
-**The demonstration sensor.** `src/sensor.rs` defines a small temperature sensor's register map on I2C: an identity register, a 16-bit temperature and a control register. It also has a simulated device that answers to the map. `sensor --sim` serves it with no hardware attached; the I2C examples and checks use it.
+**The demonstration sensor.** `src/sensor.rs` defines a small temperature sensor's register map on SPI: an identity register, a 16-bit temperature and a control register. It also has a simulated device that answers to the map. `sensor --sim` serves it with no hardware attached, and the checks that need no sensor use it. `sensor --spi <device>` would drive a real part with the same map, but none has been wired, so that path is untested.
 
 ## Building
 
@@ -126,7 +120,7 @@ Copy `target/aarch64-unknown-qnx/release/{hello,sensor,imu,layout,watch,sensorct
                      # Rust and C, zero_gyro, a refused write, SIGKILL recovered, a panic fails one write
 ```
 
-The two IMU checks need the board wired as above and lying still. On a Raspberry Pi 5 running QNX 8.0, all ten pass. All 100 declarations match the C headers, the drivers' header and io-spi's included. With the IMU at 100 Hz, `poll` woke for 50 new samples in 486.7 ms, no tick missed a deadline, and `zero_gyro` took the gyroscope's rates, each the mean of 20 samples at rest, from -0.925, -0.397 and -0.330 °/s to 0.016, -0.011 and 0.005; the check also proves the rates were off by more than 0.2 °/s before it. At 100 Hz, `poll` woke for 50 new readings in 487.8 ms, and 65 ticks missed no deadline, and `offset_mC -100000` takes a reading of 20750 m°C to -79250. `sensor --bus /dev/i2c1 --print`, with no device wired, fails with `EIO` from the I2C master, the way the simulated bus answers an empty address.
+The two IMU checks need the board wired as above and lying still. On a Raspberry Pi 5 running QNX 8.0, all ten pass. All 89 declarations match the C headers, the drivers' header and io-spi's included. With the IMU at 100 Hz, `poll` woke for 50 new samples in 486.7 ms, no tick missed a deadline, and `zero_gyro` took the gyroscope's rates, each the mean of 20 samples at rest, from -0.925, -0.397 and -0.330 °/s to 0.016, -0.011 and 0.005; the check also proves the rates were off by more than 0.2 °/s before it. At 100 Hz, `poll` woke for 50 new readings in 487.8 ms, and 65 ticks missed no deadline, and `offset_mC -100000` takes a reading of 20750 m°C to -79250.
 
 ## The demonstration
 
