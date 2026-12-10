@@ -14,6 +14,7 @@ Resource managers for QNX 8.0 in safe Rust, an SPI layer for the device drivers 
 - [Building](#building)
 - [On the target](#on-the-target)
 - [The demonstration](#the-demonstration)
+- [License](#license)
 
 ## Overview
 
@@ -176,3 +177,7 @@ The three IMU checks need the board wired as above and lying still. On a Raspber
 ## The demonstration
 
 `demo/demo.sh` runs the whole story on the target in twelve scenes, for a recording, on the real IMU. It checks the layout, then serves the IMU at 100 Hz under `supervise` and shows `poll` wake-ups 10 ms apart. It asks for the board to be tilted while samples stream, so gravity moves between the axes. It shows the deadline record, devctl from Rust and from C, the gyroscope's calibration and a refused write. Then it kills the driver mid-run while a client reads, and injects a panic into one request. Last, it serves the IMU at 2 kHz and takes 4000 samples from Rust and the latest 40 from C, and takes 4000 more while four busy loops run at the clients' priority. Copy it beside the binaries and run it as root. `DEMO_PAUSE=0` runs it without the pauses between scenes, and `DEMO_TILT` sets the seconds given to tilting (5). A dry run on the Pi passed every scene. The client went 118.9 ms without a sample across the kill, and with the busy loops running, 4000 samples came with none lost and no tick missed.
+
+## License
+
+MIT: see [LICENSE](LICENSE).
