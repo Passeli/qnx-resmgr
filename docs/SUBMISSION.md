@@ -51,7 +51,7 @@ Each of the following was checked on the Pi:
 
 ## Accomplishments that we're proud of
 
-- **Measured on the target.** Every claim in the README is checked by a script on the target, not only in unit tests.
+- **Measured on the target.** Every feature is checked by a script on the Pi, not only in unit tests, and every number in the README comes from a run there. The load, latency and priority figures come from runs made for them, outside the eleven checks.
 - **Drivers in plain Rust.** A driver in this crate is ordinary safe Rust, and still a native QNX resource manager that any C program can use.
 
 ## What we learned
