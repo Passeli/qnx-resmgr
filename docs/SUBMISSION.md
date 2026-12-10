@@ -41,7 +41,7 @@ Each of the following was checked on the Pi:
 
 ## Challenges we ran into
 
-- **The sensor wasn't what its label said.** The IMU board never answered on I2C: a scan of every address, through QNX's driver and by driving the pins in software, found nothing. Its maker's page calls it an SPI board. On SPI it answered, but with an identity of `0x4c` where the ICM-42688-P has `0x47`. Its multi-byte reads returned bytes that differ from the same registers read one at a time. Driving SPI in software gave the same wrong bytes, which cleared QNX's SPI driver. The driver now reads one register per transfer and re-reads a value's high byte so a sample can't tear.
+- **The sensor wasn't what its label said.** The IMU board never answered on I2C: a scan of every address, through QNX's driver and by driving the pins in software, found nothing. Its maker's page calls it an SPI board. On SPI it answered, but with an identity of `0x4c` where the ICM-42688-P has `0x47`, and its multi-byte reads returned bytes that differ from the same registers read one at a time. Driving SPI in software gave the same wrong bytes, which cleared QNX's SPI driver. So the driver read one register per transfer. Later the identity began to change from read to read. Rebooting the Pi restarted the part, and since then it reads `0x47` and its bursts match the registers read one at a time. The part had most likely been stuck in a bad state since bring-up. The driver now reads a sample in one burst, reading again until two bursts agree so a sample can't tear.
 - **Finding a dead driver.** A `poll` on a dead driver's connection never returns ready; it only times out. The client therefore touches the connection between short polls to notice that the driver is gone.
 - **Timer pulses.** We put them on the server's own channel, so ticks and client requests take turns on one thread and share state without a lock.
 - **The C library's write default.** `iofunc`'s default handler for a write accepts it and drops the data. The crate refuses writes unless the resource opts in.
@@ -58,7 +58,7 @@ Each of the following was checked on the Pi:
 
 ## What's next
 
-- **The IMU's full rate.** It samples at 1 kHz; the driver reads it at up to 1000 Hz one register at a time. Its FIFO would cut the transfers.
+- **The IMU's full rate.** It samples at up to 2 kHz; the driver reads it at up to 1000 Hz, two bursts per sample. Its FIFO would cut the transfers further.
 - **Threaded servers.**
 - **More iofunc messages:** directories and `mmap`.
 

@@ -1,17 +1,17 @@
 //! The TDK ICM-42688 6-axis IMU over SPI (mode 0 or 3, up to 24 MHz):
 //! temperature, acceleration and rotation rate.
 //!
-//! Every register is read in its own transfer. The part on the board this was
-//! brought up on (its identity register reads 0x4c, where an ICM-42688-P reads
-//! 0x47) answers a multi-byte read with bytes that differ from the same
-//! registers read one at a time, and the one-at-a-time values are the
-//! physically right ones; a bit-banged burst gave the same wrong bytes, so it
-//! is the part's, not the SPI driver's. A 16-bit value read as two transfers
-//! could tear while the sensor updates it, so its high byte is read again
-//! after the low one, and the pair is read again if that changed. One
-//! transfer takes about 28 µs on a Raspberry Pi 5's io-spi at 1 MHz, so a
+//! A sample is one burst: a single transfer reads all 14 data registers. The
+//! sensor could update them during the burst, so a sample is read until two
+//! bursts in a row agree. When they do, no update landed in either burst. A
 //! sampler sets the output rate no faster than it needs
-//! ([`Icm42688::set_rate_for`]): fewer updates land mid-read.
+//! ([`Icm42688::set_rate_for`]), so fewer updates land between two bursts.
+//!
+//! The identity register reads 0x47. A part that reads anything else, or a
+//! different value each time, may be stuck in a bad state. The board this was
+//! brought up on read 0x4c and gave wrong bursts until the Raspberry Pi was
+//! rebooted. Cutting only the part's power wire did not restart it, probably
+//! because it drew power through its signal pins.
 //!
 //! | Register | Meaning |
 //! |---|---|
@@ -34,8 +34,10 @@ pub const REG_WHO_AM_I: u8 = 0x75;
 pub const PWR_ACCEL_GYRO_LOW_NOISE: u8 = 0x0f;
 pub const REG_GYRO_CONFIG0: u8 = 0x4f;
 pub const REG_ACCEL_CONFIG0: u8 = 0x50;
-/// The tries at reading a value's high byte, low byte and high byte again
-/// with the high byte unchanged.
+/// The data registers a sample reads, from [`REG_TEMP_DATA1`]: temperature,
+/// then acceleration and rotation on x, y and z, two bytes each.
+pub const DATA_LEN: usize = 14;
+/// The bursts read after the first, until one equals the burst before it.
 pub const READ_TRIES: u32 = 8;
 /// The output rate codes of GYRO_CONFIG0 and ACCEL_CONFIG0 (full-scale bits
 /// 0) with their rates in Hz, slowest first; the power-on code is 0x06.
@@ -48,9 +50,8 @@ pub fn odr_for(sample_hz: u32) -> (u8, f32) {
     let want = 2.0 * sample_hz as f32;
     ODR_CODES.into_iter().find(|&(_, hz)| hz >= want).unwrap_or(ODR_CODES[ODR_CODES.len() - 1])
 }
-/// The identities accepted: the ICM-42688-P's, and the part this was brought
-/// up on, which answers the same register map.
-pub const IDS: [u8; 2] = [0x47, 0x4c];
+/// The identity register's value on an ICM-42688-P.
+pub const ID: u8 = 0x47;
 
 /// Counts per g at the power-on full scale, ±16 g.
 pub const ACCEL_LSB_PER_G: f32 = 2048.0;
@@ -86,10 +87,13 @@ impl<B: SpiBus> Icm42688<B> {
     pub fn open(bus: B) -> io::Result<Self> {
         let mut dev = Icm42688 { bus, id: 0 };
         dev.id = dev.read_reg(REG_WHO_AM_I)?;
-        if !IDS.contains(&dev.id) {
+        if dev.id != ID {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("identity {:#04x}, expected one of {:#04x} or {:#04x}", dev.id, IDS[0], IDS[1]),
+                format!(
+                    "identity {:#04x}, expected {ID:#04x} (if this part read {ID:#04x} before, it may be stuck: restart it by rebooting the Pi)",
+                    dev.id
+                ),
             ));
         }
         // from the power-on state, whatever an earlier user of the part set
@@ -131,8 +135,8 @@ impl<B: SpiBus> Icm42688<B> {
 
     /// Sets both sensors' output rate to the lowest one at least twice
     /// `sample_hz`, at the full scales the counts assume: every sample taken
-    /// that often is a new one, and fewer updates land between the reads of
-    /// a value's bytes. Returns the output rate in Hz.
+    /// that often is a new one, and fewer updates land between two bursts.
+    /// Returns the output rate in Hz.
     pub fn set_rate_for(&mut self, sample_hz: u32) -> io::Result<f32> {
         let (code, odr) = odr_for(sample_hz);
         self.write_reg(REG_GYRO_CONFIG0, code)?;
@@ -140,33 +144,46 @@ impl<B: SpiBus> Icm42688<B> {
         Ok(odr)
     }
 
-    /// A 16-bit value, high byte at `reg`, read without tearing.
-    pub fn read_i16(&mut self, reg: u8) -> io::Result<i16> {
-        for _ in 0..READ_TRIES {
-            let hi = self.read_reg(reg)?;
-            let lo = self.read_reg(reg + 1)?;
-            if self.read_reg(reg)? == hi {
-                return Ok(i16::from_be_bytes([hi, lo]));
-            }
-        }
-        Err(io::Error::new(io::ErrorKind::TimedOut, format!("register {reg:#04x} kept changing during the read")))
+    /// The data registers, in one burst.
+    pub fn read_data(&mut self) -> io::Result<[u8; DATA_LEN]> {
+        let mut buf = [0u8; DATA_LEN + 1];
+        buf[0] = 0x80 | REG_TEMP_DATA1;
+        self.bus.transfer(&mut buf)?;
+        let mut data = [0u8; DATA_LEN];
+        data.copy_from_slice(&buf[1..]);
+        Ok(data)
     }
 
+    /// A sample whose burst equals the burst before it: no update landed in
+    /// either, so no value is torn between an old and a new reading.
     pub fn sample(&mut self) -> io::Result<Sample> {
-        let mut raw = [0i16; 7];
-        for (i, v) in raw.iter_mut().enumerate() {
-            *v = self.read_i16(REG_TEMP_DATA1 + 2 * i as u8)?;
+        let mut last = self.read_data()?;
+        for _ in 0..READ_TRIES {
+            let data = self.read_data()?;
+            if data == last {
+                return Ok(Sample::from_data(&data));
+            }
+            last = data;
         }
-        let f = |v: i16| f32::from(v);
-        Ok(Sample {
-            temp_c: f(raw[0]) / 132.48 + 25.0,
-            accel_g: [f(raw[1]) / ACCEL_LSB_PER_G, f(raw[2]) / ACCEL_LSB_PER_G, f(raw[3]) / ACCEL_LSB_PER_G],
-            gyro_dps: [f(raw[4]) / GYRO_LSB_PER_DPS, f(raw[5]) / GYRO_LSB_PER_DPS, f(raw[6]) / GYRO_LSB_PER_DPS],
-        })
+        Err(io::Error::new(io::ErrorKind::TimedOut, "the data registers kept changing between bursts"))
     }
 }
 
 impl Sample {
+    /// The sample the data registers hold.
+    pub fn from_data(data: &[u8; DATA_LEN]) -> Sample {
+        let mut raw = [0i16; 7];
+        for (v, b) in raw.iter_mut().zip(data.chunks_exact(2)) {
+            *v = i16::from_be_bytes([b[0], b[1]]);
+        }
+        let f = |v: i16| f32::from(v);
+        Sample {
+            temp_c: f(raw[0]) / 132.48 + 25.0,
+            accel_g: [f(raw[1]) / ACCEL_LSB_PER_G, f(raw[2]) / ACCEL_LSB_PER_G, f(raw[3]) / ACCEL_LSB_PER_G],
+            gyro_dps: [f(raw[4]) / GYRO_LSB_PER_DPS, f(raw[5]) / GYRO_LSB_PER_DPS, f(raw[6]) / GYRO_LSB_PER_DPS],
+        }
+    }
+
     /// The sample with a gyroscope bias taken off.
     pub fn less_bias(mut self, bias: [f32; 3]) -> Sample {
         for (g, b) in self.gyro_dps.iter_mut().zip(bias) {
@@ -240,9 +257,11 @@ mod tests {
         let dev = Icm42688::open(&mut sim).unwrap();
         assert_eq!(dev.id(), 0x47);
         assert_eq!(sim.regs[usize::from(REG_PWR_MGMT0)], PWR_ACCEL_GYRO_LOW_NOISE);
-        assert!(Icm42688::open(simulated(0x4c)).is_ok());
-        let e = Icm42688::open(simulated(0x12)).err().unwrap();
-        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        // 0x4c is what the bring-up board read while it was stuck
+        for id in [0x4c, 0x12] {
+            let e = Icm42688::open(simulated(id)).err().unwrap();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
@@ -308,32 +327,34 @@ mod tests {
     }
 
     #[test]
-    fn every_register_goes_in_its_own_transfer() {
+    fn a_still_sample_is_two_bursts() {
         let mut sim = simulated(0x47);
         let mut dev = Icm42688::open(&mut sim).unwrap();
         dev.sample().unwrap();
-        // identity, reset, power, then 7 values of 3 transfers each
-        assert_eq!(sim.transfers(), 3 + 7 * 3);
+        // identity, reset, power, then two equal bursts
+        assert_eq!(sim.transfers(), 3 + 2);
     }
 
     #[test]
-    fn a_value_that_changes_mid_read_is_read_again() {
-        // The high byte of the temperature moves once, between its two reads.
+    fn a_sample_that_changes_between_bursts_is_read_again() {
+        // The high byte of the temperature moves once, before the second
+        // burst (the third read, after the identity and the first burst).
         let mut n = 0;
-        let sim = simulated(0x47).before_read(move |r| {
+        let mut sim = simulated(0x47).before_read(move |r| {
             n += 1;
-            if n == 4 {
+            if n == 3 {
                 r[0x1d] = 0x01;
             }
         });
-        let mut dev = Icm42688::open(sim).unwrap();
+        let mut dev = Icm42688::open(&mut sim).unwrap();
         let s = dev.sample().unwrap();
         assert!((s.temp_c - (256.0 / 132.48 + 25.0)).abs() < 0.01);
+        assert_eq!(sim.transfers(), 3 + 3);
     }
 
     #[test]
     fn a_value_that_never_settles_is_an_error() {
-        // The high byte of the temperature moves before every read.
+        // The high byte of the temperature moves before every burst.
         let sim = simulated(0x47).before_read(|r| r[0x1d] = r[0x1d].wrapping_add(1));
         let mut dev = Icm42688::open(sim).unwrap();
         assert_eq!(dev.sample().unwrap_err().kind(), io::ErrorKind::TimedOut);
