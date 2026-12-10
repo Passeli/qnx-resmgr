@@ -44,8 +44,8 @@ echo "$st" | grep -q " missed 0 " && ok "no tick missed its deadline" || bad "st
 
 c=$(./c_client /dev/imu0 batch)
 echo "$c"
-echo "$c" | awk '{ exit !($1 == "count" && $2 == 40 && $9 == "span_us" && $10 > 18000 && $10 < 21000 && $11 == "accel_z_ug" && $12 > 900000 && $12 < 1100000) }' \
-    && ok "the C client reads a batch of 40, 0.5 ms apart" || bad "c_client gave '$c'"
+echo "$c" | awk '{ exit !($1 == "count" && $2 == 40 && $3 == "lost" && $4 == 0 && $9 == "span_us" && $10 > 18000 && $10 < 21000 && $11 == "accel_z_ug" && $12 > 900000 && $12 < 1100000) }' \
+    && ok "the C client reads the latest 40 samples, 0.5 ms apart, none lost" || bad "c_client gave '$c'"
 
 ./watch --count 50 --timeout-ms 1000 /dev/imu0 > imu-fifo-watch.out 2>&1 \
     && ok "poll woke for 50 new samples on the text file" || bad "watch: $(tail -1 imu-fifo-watch.out)"

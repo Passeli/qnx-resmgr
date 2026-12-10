@@ -4,7 +4,8 @@
 # with the ICM-42688 IMU on /dev/io-spi/spi0/dev0. Each scene prints a heading,
 # runs its commands visibly, then waits DEMO_PAUSE seconds (3 by default; 0
 # for a dry run). Scene 4 asks for the board to be tilted, and gives
-# DEMO_TILT seconds (5 by default) of samples to do it in.
+# DEMO_TILT seconds (5 by default) of samples to do it in. Scene 11 runs four
+# busy loops for a few seconds.
 cd "$(dirname "$0")" || exit 2
 [ "$(id -u)" = 0 ] || { echo "run this as root"; exit 2; }
 pause=${DEMO_PAUSE:-3}
@@ -14,7 +15,13 @@ dev=/dev/imu0
 scene() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
 show() { printf '\033[2m$ %s\033[0m\n' "$*"; sh -c "$*"; }
 wait_scene() { [ "$pause" = 0 ] || sleep "$pause"; }
-cleanup() { slay -f supervise > /dev/null 2>&1; slay -f imu > /dev/null 2>&1; }
+spin=""
+cleanup() {
+    [ -n "$spin" ] && kill $spin > /dev/null 2>&1
+    spin=""
+    slay -f supervise > /dev/null 2>&1
+    slay -f imu > /dev/null 2>&1
+}
 trap cleanup EXIT
 cleanup
 
@@ -71,7 +78,31 @@ show "cat $dev"
 show "grep -c 'supervise: started' demo-driver.log"
 wait_scene
 
-scene "10. The path goes with the driver"
+scene "10. Every sample at 2 kHz: the FIFO, emptied by a thread above the clients"
+cleanup
+sleep 0.3
+./imu --rate-hz 2000 $dev > demo-fifo.log 2>&1 &
+n=0; while [ ! -e $dev ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done
+sleep 0.5
+show "pidin -p imu"
+show "./sensorctl $dev samples 4000"
+show "./c_client $dev batch"
+wait_scene
+
+scene "11. Four busy loops at the clients' priority: the sampler keeps its schedule"
+printf '\033[2m$ %s\033[0m\n' "for k in 1 2 3 4; do on -p 10 sh -c 'while :; do :; done' & done"
+for k in 1 2 3 4; do
+    on -p 10 sh -c 'while :; do :; done' &
+    spin="$spin $!"
+done
+sleep 1
+show "on -p 30 ./sensorctl $dev samples 4000"
+kill $spin
+spin=""
+show "cat $dev-stats"
+wait_scene
+
+scene "12. The path goes with the driver"
 cleanup
 sleep 0.3
 show "ls $dev || echo 'gone'"

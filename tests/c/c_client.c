@@ -2,7 +2,7 @@
  * only include/sensor_devctl.h.
  *   c_client [path]        the sensor: "millicelsius <n> offset_mc <n> sequence <n>"
  *   c_client <path> imu    the IMU: "temp_mc <n> accel_ug <x y z> gyro_mdps <x y z> sequence <n>"
- *   c_client <path> batch  a sampled IMU's oldest kept samples:
+ *   c_client <path> batch  a sampled IMU's latest samples, as a client starting up asks for them:
  *                          "count <n> lost <n> first <seq> last <seq> span_us <us> accel_z_ug <z of the last>"
  * Exits 0, or prints the errno's text and exits 1. */
 #include <errno.h>
@@ -22,9 +22,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (batch) {
+        /* the latest sample's number, then the samples after the one 40 before it */
+        imu_sample_t s;
+        int err = devctl(fd, DCMD_IMU_SAMPLE, &s, sizeof s, NULL);
         static imu_batch_t b;
-        b.after = 0;
-        int err = devctl(fd, DCMD_IMU_BATCH, &b, sizeof b, NULL);
+        b.after = s.sequence > IMU_BATCH_MAX ? s.sequence - IMU_BATCH_MAX : 0;
+        if (err == EOK)
+            err = devctl(fd, DCMD_IMU_BATCH, &b, sizeof b, NULL);
         close(fd);
         if (err != EOK) {
             fprintf(stderr, "c_client: %s: %s\n", path, strerror(err));
