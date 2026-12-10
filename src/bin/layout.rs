@@ -62,6 +62,7 @@ fn main() {
         ("const", "MSG_FLAG_SIDE_CHANNEL", i64::from(MSG_FLAG_SIDE_CHANNEL)),
         ("const", "CLOCK_MONOTONIC", i64::from(CLOCK_MONOTONIC)),
         ("size", "timer_t", size_of::<std::ffi::c_int>() as i64),
+        ("size", "pthread_t", size_of::<PthreadT>() as i64),
         ("size", "struct timespec", size_of::<Timespec>() as i64),
         ("size", "struct itimerspec", size_of::<Itimerspec>() as i64),
         ("offset", "struct itimerspec.it_interval", offset_of!(Itimerspec, interval) as i64),

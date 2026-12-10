@@ -15,6 +15,7 @@
 #include <time.h>
 #include <poll.h>
 #include <signal.h>
+#include <pthread.h>
 #include "sensor_devctl.h"
 
 #define SIZE(t)       printf("size %s %zu\n", #t, sizeof(t))
@@ -87,6 +88,7 @@ int main(void) {
     CONST(MSG_FLAG_SIDE_CHANNEL);
     CONST(CLOCK_MONOTONIC);
     SIZE(timer_t);
+    SIZE(pthread_t);
     SIZE(struct timespec);
     SIZE(struct itimerspec);
     OFF(struct itimerspec, it_interval);

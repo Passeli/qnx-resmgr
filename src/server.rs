@@ -12,7 +12,8 @@
 //! - [`Server::on_wake`] runs a closure on the server's thread whenever
 //!   another thread calls [`Waker::wake`]: a thread that does slow work, such
 //!   as reading a sensor, wakes clients through it without holding up any
-//!   request.
+//!   request. [`set_thread_priority`] lets such a thread run above the
+//!   clients.
 //! - A panic in a resource or a tick ends that one request or tick, and the
 //!   server goes on.
 
@@ -252,6 +253,17 @@ impl Server {
             }
         }
     }
+}
+
+/// Sets the calling thread's priority, keeping its scheduling policy. A
+/// thread doing a driver's fixed-rate work can run above its clients, so
+/// busy clients do not delay it. Priorities above 63 need root.
+pub fn set_thread_priority(priority: u8) -> io::Result<()> {
+    let rc = unsafe { sys::pthread_setschedprio(sys::pthread_self(), c_int::from(priority)) };
+    if rc != sys::EOK {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    Ok(())
 }
 
 /// The errno a client sees for `e`: its own code if it carries one (a QNX

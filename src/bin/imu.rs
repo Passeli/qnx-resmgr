@@ -20,6 +20,9 @@
 //!   ones arrive, `DCMD_IMU_BATCH` gives every sample with its number and
 //!   time, and `<path>-stats` gives the timer's deadline record. Without
 //!   `--rate-hz`, each read takes a fresh sample.
+//! - `--sampler-priority <n>`: the priority of the thread that empties the
+//!   FIFO, 1 to 254; 20 by default, above the clients' usual 10, so busy
+//!   clients do not hold it up. Its SPI requests run at this priority too.
 //! - `--access <mode>[:<uid>:<gid>]`: the path's mode, owner and group.
 //! - `--fault-injection`: a written `panic` panics inside the request; the
 //!   client's write fails with EIO, and the driver goes on serving. A written
@@ -52,6 +55,7 @@ struct Args {
     rate: Option<u32>,
     access: Option<Access>,
     faults: bool,
+    sampler_priority: u8,
     path: String,
 }
 
@@ -64,6 +68,7 @@ fn args() -> Args {
         rate: None,
         access: None,
         faults: false,
+        sampler_priority: 20,
         path: "/dev/imu0".into(),
     };
     let mut it = std::env::args().skip(1);
@@ -78,6 +83,9 @@ fn args() -> Args {
             }
             "--access" => a.access = Some(it.next().and_then(|s| Access::parse(&s).ok()).unwrap_or_else(|| usage())),
             "--fault-injection" => a.faults = true,
+            "--sampler-priority" => {
+                a.sampler_priority = it.next().and_then(|v| v.parse().ok()).filter(|&n| n >= 1).unwrap_or_else(|| usage())
+            }
             p if !p.starts_with('-') => a.path = p.into(),
             _ => usage(),
         }
@@ -87,7 +95,7 @@ fn args() -> Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: imu [--spi <io-spi device>] [--hz <clock>] [--sim] [--print] [--rate-hz 25|50|100|200|500|1000|2000] [--access <mode>[:<uid>:<gid>]] [--fault-injection] [path]"
+        "usage: imu [--spi <io-spi device>] [--hz <clock>] [--sim] [--print] [--rate-hz 25|50|100|200|500|1000|2000] [--sampler-priority <1-254>] [--access <mode>[:<uid>:<gid>]] [--fault-injection] [path]"
     );
     exit(2);
 }
@@ -146,7 +154,7 @@ mod serve {
     use qnx_resmgr::icm42688::{self, BiasAverage, Command, Sample, Timeline};
     use qnx_resmgr::pace::{self, DeadlineStats, Tick};
     use qnx_resmgr::proto::{self, IMU_BATCH_MAX, ImuBatch, ImuRecord, ImuSample};
-    use qnx_resmgr::server::Server;
+    use qnx_resmgr::server::{self, Server};
     use std::io;
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::time::Duration;
@@ -448,7 +456,12 @@ mod serve {
                         was_full: false,
                         empty: 0,
                     };
+                    let priority = a.sampler_priority;
                     std::thread::Builder::new().name("sampler".into()).spawn(move || {
+                        if let Err(e) = server::set_thread_priority(priority) {
+                            eprintln!("imu: setting the sampler's priority to {priority}: {e}");
+                            std::process::exit(1);
+                        }
                         pace::run_every(Duration::from_secs(1) / drain_hz, |tick| {
                             if sampler.tick(tick)
                                 && let Err(e) = waker.wake()
@@ -457,7 +470,7 @@ mod serve {
                             }
                         })
                     })?;
-                    note = format!(": every sample at {rate} Hz through the FIFO, emptied {drain_hz} times a second by its own thread");
+                    note = format!(": every sample at {rate} Hz through the FIFO, emptied {drain_hz} times a second by its own thread at priority {}", a.sampler_priority);
                 }
             }
             eprintln!("imu: serving {path} (identity {id:#04x}){note}");

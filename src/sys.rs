@@ -79,6 +79,7 @@ pub const ENOSYS: c_int = 89;
 /// pointers: Rust never owns or sizes them.
 pub type Ctp = *mut c_void;
 pub type Dispatch = *mut c_void;
+pub type PthreadT = c_int;
 
 /// The shape of the I/O handlers this crate installs: read, write and close_ocb
 /// all take the context, one pointer and the open control block.
@@ -242,6 +243,9 @@ unsafe extern "C" {
     pub fn pulse_attach(dpp: Dispatch, flags: c_int, code: c_int, func: PulseHandler, handle: *mut c_void) -> c_int;
     pub fn message_connect(dpp: Dispatch, flags: c_int) -> c_int;
     pub fn timer_create(clock: c_int, evp: *mut SigEvent, timerid: *mut c_int) -> c_int;
+    pub fn pthread_self() -> PthreadT;
+    /// Returns EOK or an errno value; it does not set `errno`.
+    pub fn pthread_setschedprio(thread: PthreadT, prio: c_int) -> c_int;
     /// Sends a pulse on a connection; a priority of -1 is the caller's.
     pub fn MsgSendPulse(coid: c_int, priority: c_int, code: c_int, value: c_int) -> c_int;
     pub fn timer_settime(timerid: c_int, flags: c_int, value: *const Itimerspec, ovalue: *mut Itimerspec) -> c_int;
