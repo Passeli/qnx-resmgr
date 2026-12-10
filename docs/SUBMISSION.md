@@ -24,7 +24,7 @@ Each of the following was checked on the Pi:
 
 - **Reads that don't tear.** Each open keeps its own snapshot, so a client reading in small pieces gets one whole reading.
 - **Writes arrive whole, or are refused with the reason.** `echo zero_gyro > /dev/imu0` calibrates the gyroscope; a bad command gets `EINVAL`.
-- **Fixed-rate sampling from a QNX timer, with a deadline record.** The IMU at 100 Hz missed no deadline, with 99 to 139 µs of lateness.
+- **Fixed-rate sampling with a deadline record.** From a QNX timer on the server's thread, or from a thread of the driver's own, as the IMU does. Its sampler at 100 Hz missed no deadline in 1105 ticks, each 285 to 312 µs late.
 - **`poll` and `select` wake a client for each new sample.**
 - **Every sample at 2 kHz.** The part queues its samples in a FIFO, a thread of the driver's own empties it 100 times a second, and a client asks for every sample after the last one it has. 4000 came in order with none lost, timed by the part's own clock. No request waits for SPI: the longest of 1.7 million took 29 µs.
 - **A typed devctl interface, declared once for Rust and once for C.** Both declarations are checked against each other on the target. A C program reads the IMU from the Rust driver.
@@ -35,7 +35,7 @@ Each of the following was checked on the Pi:
 ## How we built it
 
 - **The C interface by hand.** The declarations are written by hand in `src/sys.rs` instead of generated. The program `layout` prints every size, offset and constant the Rust side assumes. A small C program, compiled with `qcc` against the real QNX headers, prints the same names. A check on the target fails on any difference; all 99 match.
-- **No unsafe code in a driver.** All unsafe code sits in two files.
+- **No unsafe code in a driver.** The drivers have none; the unsafe code sits where the library calls C: the resource manager, the C declarations, and the SPI and client devctl calls.
 - **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the SPI simulation, the IMU driver against a simulated IMU) run 55 tests on a Linux machine.
 - **Target checks.** Eleven shell checks run on the Pi as root, three of them on the real IMU.
 - **Toolchain.** QNX SDP 8.0 with the Ferrocene Rust toolchain, target `aarch64-unknown-qnx`.

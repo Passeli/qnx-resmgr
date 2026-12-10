@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 470" role="img" aria-label="Clients reach the Rust driver process through QNX message passing; the driver's one thread takes client requests and timer pulses in turn, and reaches the IMU through the SPI driver process or a simulated device; supervise restarts the driver when it dies.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 520" role="img" aria-label="Clients reach the Rust driver process through QNX message passing. Its request thread answers them from shared state; a sampler thread at priority 20 empties the IMU's FIFO through the SPI driver process, hands the samples over under a lock, and wakes waiting clients with a pulse to the request thread. supervise restarts the driver when it dies.">
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
     </marker>
   </defs>
-  <rect width="860" height="470" fill="#fff"/>
+  <rect width="880" height="520" fill="#fff"/>
   <g font-family="sans-serif" font-size="13" fill="#222" stroke="#555" stroke-width="1.5">
     <!-- clients -->
     <g fill="none">
@@ -24,59 +24,71 @@
     </g>
 
     <!-- message passing -->
-    <line x1="190" y1="165" x2="300" y2="165" marker-end="url(#a)" marker-start="url(#a)"/>
+    <line x1="190" y1="115" x2="300" y2="115" marker-end="url(#a)" marker-start="url(#a)"/>
     <g stroke="none" text-anchor="middle" font-size="11">
-      <text x="245" y="150">open read write</text>
-      <text x="245" y="185">devctl  notify</text>
-      <text x="245" y="200">(kernel messages)</text>
+      <text x="245" y="100">open read write</text>
+      <text x="245" y="135">devctl  notify</text>
+      <text x="245" y="150">(kernel messages)</text>
     </g>
 
     <!-- driver process -->
     <g fill="none">
-      <rect x="300" y="40" width="330" height="290" rx="8" stroke-width="2.5" stroke="#1f6feb"/>
-      <rect x="320" y="80" width="290" height="70" rx="5"/>
-      <rect x="320" y="175" width="135" height="60" rx="5"/>
-      <rect x="475" y="175" width="135" height="60" rx="5"/>
-      <rect x="320" y="260" width="290" height="50" rx="5"/>
+      <rect x="300" y="40" width="360" height="370" rx="8" stroke-width="2.5" stroke="#1f6feb"/>
+      <rect x="320" y="80" width="310" height="70" rx="5"/>
+      <rect x="320" y="175" width="125" height="60" rx="5"/>
+      <rect x="475" y="175" width="155" height="60" rx="5"/>
+      <rect x="320" y="260" width="310" height="65" rx="5" stroke="#1f6feb"/>
+      <rect x="320" y="345" width="310" height="50" rx="5"/>
     </g>
     <g stroke="none" text-anchor="middle">
-      <text x="465" y="62" font-weight="bold">Driver process: imu (Rust)</text>
-      <text x="465" y="103">Server: one thread, one channel</text>
-      <text x="465" y="121" font-size="11">all unsafe code is here and in sys.rs;</text>
-      <text x="465" y="137" font-size="11">a panic answers one request with EIO</text>
-      <text x="387" y="200">impl Resource</text>
-      <text x="387" y="218" font-size="11">content / write / devctl</text>
-      <text x="542" y="200">every(10 ms)</text>
-      <text x="542" y="218" font-size="11">timer pulses, deadlines</text>
-      <text x="465" y="282">SpiBus trait</text>
-      <text x="465" y="299" font-size="11">QnxSpi  or  SimSpiRegisters (any host)</text>
+      <text x="480" y="62" font-weight="bold">Driver process: imu (Rust)</text>
+      <text x="475" y="103">Request thread: Server, one channel</text>
+      <text x="475" y="121" font-size="11">wraps the C calls: the driver has no unsafe code;</text>
+      <text x="475" y="137" font-size="11">a panic answers one request with EIO</text>
+      <text x="382" y="200">impl Resource</text>
+      <text x="382" y="218" font-size="11">content / write / devctl</text>
+      <text x="552" y="196">Shared, behind a lock</text>
+      <text x="552" y="212" font-size="11">latest sample, 2 s history,</text>
+      <text x="552" y="226" font-size="11">deadline record</text>
+      <text x="475" y="281">Sampler thread, priority 20</text>
+      <text x="475" y="298" font-size="11">every 10 ms empties the IMU's FIFO, hands the</text>
+      <text x="475" y="313" font-size="11">samples over, and wakes clients with a pulse</text>
+      <text x="475" y="367">SpiBus trait</text>
+      <text x="475" y="384" font-size="11">QnxSpi  or  SimSpiRegisters (any host)</text>
     </g>
-    <line x1="387" y1="150" x2="387" y2="175" marker-end="url(#a)"/>
-    <line x1="542" y1="175" x2="542" y2="150" marker-end="url(#a)"/>
-    <line x1="465" y1="235" x2="465" y2="260" marker-end="url(#a)"/>
+    <!-- request thread to the resource, the resource to the shared state -->
+    <line x1="382" y1="150" x2="382" y2="175" marker-end="url(#a)"/>
+    <line x1="445" y1="205" x2="475" y2="205" marker-end="url(#a)" marker-start="url(#a)"/>
+    <!-- the sampler hands samples over, and reads the sensor -->
+    <line x1="552" y1="260" x2="552" y2="235" marker-end="url(#a)"/>
+    <line x1="475" y1="325" x2="475" y2="345" marker-end="url(#a)"/>
+    <!-- the wake-up pulse back to the request thread -->
+    <polyline points="630,292 645,292 645,115 630,115" fill="none" stroke-dasharray="5 4" marker-end="url(#a)"/>
 
     <!-- supervise -->
-    <rect x="300" y="395" width="330" height="50" rx="8" fill="none" stroke-dasharray="5 4"/>
+    <rect x="300" y="450" width="360" height="50" rx="8" fill="none" stroke-dasharray="5 4"/>
     <g stroke="none" text-anchor="middle">
-      <text x="465" y="417">supervise</text>
-      <text x="465" y="434" font-size="11">restarts the driver when it ends; clients reconnect</text>
+      <text x="480" y="472">supervise</text>
+      <text x="480" y="489" font-size="11">restarts the driver when it ends; clients reconnect</text>
     </g>
-    <line x1="465" y1="395" x2="465" y2="330" marker-end="url(#a)" stroke-dasharray="5 4"/>
-    <text x="475" y="367" stroke="none" font-size="11">spawn, wait</text>
+    <line x1="480" y1="450" x2="480" y2="410" marker-end="url(#a)" stroke-dasharray="5 4"/>
+    <text x="490" y="434" stroke="none" font-size="11">spawn, wait</text>
 
     <!-- SPI driver and IMU -->
     <g fill="none">
-      <rect x="680" y="200" width="160" height="60" rx="8"/>
-      <rect x="680" y="320" width="160" height="50" rx="8"/>
+      <rect x="700" y="320" width="165" height="70" rx="8"/>
+      <rect x="700" y="440" width="165" height="55" rx="8"/>
     </g>
     <g stroke="none" text-anchor="middle">
-      <text x="760" y="225">SPI driver process</text>
-      <text x="760" y="243" font-size="11">/dev/io-spi/spi0/dev0</text>
-      <text x="760" y="350">ICM-42688 IMU</text>
+      <text x="782" y="342">SPI driver process</text>
+      <text x="782" y="359" font-size="11">/dev/io-spi/spi0/dev0</text>
+      <text x="782" y="375" font-size="11">at the sampler's priority</text>
+      <text x="782" y="462">ICM-42688 IMU</text>
+      <text x="782" y="479" font-size="11">FIFO: every sample, 2 kHz</text>
     </g>
-    <line x1="610" y1="285" x2="680" y2="230" marker-end="url(#a)"/>
-    <text x="652" y="282" stroke="none" font-size="11">devctl</text>
-    <line x1="760" y1="260" x2="760" y2="320" marker-end="url(#a)"/>
-    <text x="768" y="295" stroke="none" font-size="11">SPI bus</text>
+    <line x1="630" y1="370" x2="700" y2="358" marker-end="url(#a)"/>
+    <text x="681" y="352" stroke="none" font-size="11" text-anchor="middle">devctl</text>
+    <line x1="782" y1="390" x2="782" y2="440" marker-end="url(#a)"/>
+    <text x="790" y="420" stroke="none" font-size="11">SPI bus</text>
   </g>
 </svg>

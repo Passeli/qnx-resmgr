@@ -2,6 +2,21 @@
 
 Resource managers for QNX 8.0 in safe Rust, an SPI layer for the device drivers behind them, and a driver for a real sensor: a 6-axis IMU on SPI.
 
+- [Overview](#overview)
+- [Sampling](#sampling)
+- [Architecture](#architecture)
+- [What it gives a driver](#what-it-gives-a-driver)
+- [Layout](#layout)
+- [The sensors](#the-sensors)
+  - [The IMU](#the-imu)
+  - [Reading SPI while processes start](#reading-spi-while-processes-start)
+  - [The demonstration sensor](#the-demonstration-sensor)
+- [Building](#building)
+- [On the target](#on-the-target)
+- [The demonstration](#the-demonstration)
+
+## Overview
+
 On QNX, a driver is a process that registers a path (`/dev/imu0`) and answers the open, read and write messages that clients' ordinary file calls send it. The C library for this, `iofunc` and `resmgr`, works through function tables, opaque structures and offsets. This crate wraps it, so that a driver in Rust is a type with one method:
 
 ```rust
@@ -24,7 +39,9 @@ server.run()?;
 temp_c 23.60 accel_g -0.0586 0.0156 1.0112 gyro_dps -1.04 -0.12 0.00
 ```
 
-With `--rate-hz 100`, a thread of the driver's own samples the IMU 100 times a second instead, `./watch /dev/imu0` wakes in `poll` for each new sample, and `cat /dev/imu0-stats` gives the sampler's deadline record:
+## Sampling
+
+By default each read takes a fresh sample. With `--rate-hz 100`, a thread of the driver's own samples the IMU 100 times a second instead, `./watch /dev/imu0` wakes in `poll` for each new sample, and `cat /dev/imu0-stats` gives the sampler's deadline record:
 
 ```
 period_us 10000 ticks 1105 missed 0 late_min_us 285 late_max_us 312 late_mean_us 287
@@ -32,7 +49,7 @@ period_us 10000 ticks 1105 missed 0 late_min_us 285 late_max_us 312 late_mean_us
 
 That is a Raspberry Pi 5 at 100 Hz: no tick missed, and 27 µs from the earliest tick to the latest. The steady part, `late_min`, differed between runs: from 254 to 325 µs for the IMU's sampler, and from 57 to 514 µs for timers on the server's thread. Within one run it barely moves, so it is an offset rather than jitter. That fits wake-ups landing on the system clock's tick, but the cause is not measured. `echo zero_gyro > /dev/imu0` calibrates the gyroscope: the mean rotation over the next 50 samples becomes its bias. Any other write is refused with `EINVAL`.
 
-A client that needs every sample, not just the latest, asks for them. With `--rate-hz 2000` the part queues each sample in its FIFO, the timer empties the FIFO 100 times a second, and `DCMD_IMU_BATCH` hands a client up to 40 samples at a time, each numbered and timed by the part's clock. The client passes back the last number it has, so the driver keeps nothing per client, and a client that falls more than 2 s behind is told how many it lost. On the Pi:
+A client that needs every sample, not just the latest, asks for them. With `--rate-hz 2000` the part queues each sample in its FIFO, a sampler thread empties the FIFO 100 times a second, and `DCMD_IMU_BATCH` hands a client up to 40 samples at a time, each numbered and timed by the part's clock. The client passes back the last number it has, so the driver keeps nothing per client, and a client that falls more than 2 s behind is told how many it lost. On the Pi:
 
 ```
 $ ./sensorctl /dev/imu0 samples 4000
@@ -41,11 +58,13 @@ samples 4000 lost 0 sequence 813..4812 part_hz 2000.0 wall_hz 1969.1 accel_g 1.0
 
 `part_hz` is the rate by the part's own clock, `wall_hz` by the Pi's: over 50,000 samples, this part's clock ran 1.2% slow.
 
+## Architecture
+
 ![The clients, the driver process and what it reaches](docs/architecture.svg)
 
 ## What it gives a driver
 
-- **No unsafe code in the driver.** All of it sits in `src/server.rs` and `src/sys.rs`.
+- **No unsafe code in the driver.** The drivers here (`imu`, `sensor`, `hello` and the `counter` example) have none. The unsafe code is where the library calls C: the resource manager in `src/server.rs`, the declarations in `src/sys.rs`, and the devctl calls of `QnxSpi` in `src/spi.rs` and `SensorClient` in `src/client.rs`. The `watch` client also calls `poll` directly.
 - **Reads that don't tear.** Each open file keeps a snapshot, taken when it is read from offset 0. A client reading in small pieces gets one whole reading, never the start of one and the end of the next. Another client opening meanwhile gets its own.
 - **A panic is one failed read, not a dead driver.** A panic inside `content` answers that request with `EIO`, and the server goes on serving.
 - **Writes reach the driver whole, or are refused.** A resource that returns `true` from `writable()` gets each client write as one call to `write(&[u8])`, up to 4 KiB, the way a setting file takes one value. Its error is what the client's `write` returns: `InvalidInput` becomes `EINVAL`, `Unsupported` becomes `ENOSYS`, and an error carrying a QNX code keeps it. A resource that isn't writable refuses every write, root's included. The C library's default would accept the write and drop its data.
@@ -64,13 +83,13 @@ samples 4000 lost 0 sequence 813..4812 part_hz 2000.0 wall_hz 1969.1 accel_g 1.0
 |---|---|
 | `src/access.rs` | a path's mode, owner and group (any host) |
 | `src/content.rs` | the `Resource` trait and the per-open snapshots (any host) |
-| `src/pace.rs` | a fixed-rate tick's deadline record (any host) |
+| `src/pace.rs` | a fixed-rate tick's deadline record, and `run_every`, a thread's fixed-rate loop (any host) |
 | `src/history.rs` | the last samples by number, for clients that want every one (any host) |
 | `src/proto.rs` | the drivers' devctl commands and structures (any host) |
 | `src/client.rs` | `SensorClient`, the devctl interface from Rust (QNX) |
 | `include/sensor_devctl.h` | the same commands for C |
 | `src/server.rs` | the resource manager (QNX) |
-| `src/spi.rs` | `SpiBus`, `SimSpiRegisters` (any host); `QnxSpi` (QNX) |
+| `src/spi.rs` | `SpiBus`, `read_registers`, `SimSpiRegisters` (any host); `QnxSpi` (QNX) |
 | `src/icm42688.rs` | the ICM-42688 IMU driver, its calibration and a simulated IMU (any host) |
 | `src/sensor.rs` | a demonstration sensor's register map on SPI and a simulated device for it (any host) |
 | `src/sys.rs` | the C declarations (QNX) |
@@ -89,7 +108,9 @@ samples 4000 lost 0 sequence 813..4812 part_hz 2000.0 wall_hz 1969.1 accel_g 1.0
 
 ## The sensors
 
-**The IMU.** A Sysrox SRX-IMU00-DEV board carries a TDK ICM-42688: a 3-axis accelerometer and a 3-axis gyroscope with a temperature sensor. The board is built for SPI. It goes on the Pi's SPI0: SCLK on header pin 23, MOSI on 19, MISO on 21, chip select CE0 on 24, power on 3.3 V. `imu` reads it in SPI mode 0 at 1 MHz.
+### The IMU
+
+A Sysrox SRX-IMU00-DEV board carries a TDK ICM-42688: a 3-axis accelerometer and a 3-axis gyroscope with a temperature sensor. The board is built for SPI. It goes on the Pi's SPI0: SCLK on header pin 23, MOSI on 19, MISO on 21, chip select CE0 on 24, power on 3.3 V. `imu` reads it in SPI mode 0 at 1 MHz.
 
 The part reads `0x47` from its identity register, as an ICM-42688-P should. During bring-up it read `0x4c` instead. It also answered a multi-byte read with bytes that differed from the same registers read one at a time, and driving the SPI pins in software gave the same wrong burst. Most likely the part was stuck in a bad state all along: on 9 December its identity read a different value on almost every read, and constant registers flipped bits. Rebooting the Pi restarted the part and cleared it. Unplugging only the IMU's power wire does not restart the part, probably because it draws power through its signal pins. Since then, the identity reads `0x47` 200 times in 200. A 14-byte burst of the data registers, read with the sensors stopped, equals the same registers read one at a time, 50 times in 50. With the sensors running, the two ways give the same mean over 300 samples each.
 
@@ -97,7 +118,9 @@ So the driver reads a sample as one burst of all 14 data registers. It reads bur
 
 Sampled, the driver reads the part's FIFO instead, on a thread of its own, so no request waits for SPI. Each 16-byte entry holds one sample and a timestamp of the part's clock, and one transfer carries up to 15 entries. The driver numbers the samples by their timestamps, so a sample the FIFO dropped leaves a gap in the numbers rather than going unnoticed. `--rate-hz` takes only the rates the part offers: 25, 50, 100, 200, 500, 1000 or 2000.
 
-**Reading SPI while processes start.** Starting processes made SPI reads go wrong, even with the driver at a higher priority. Reads of registers that never change came back as zeros, from some byte on to the end, and never with single bits flipped: the part had stopped answering mid-transfer. That is what happens when chip select drops while the clock goes on, and it was worse the faster the clock. Two loops started `cat` 3000 times while a client took every sample at 2 kHz, for 25 to 40 s:
+### Reading SPI while processes start
+
+Starting processes made SPI reads go wrong, even with the driver at a higher priority. Reads of registers that never change came back as zeros, from some byte on to the end, and never with single bits flipped: the part had stopped answering mid-transfer. That is what happens when chip select drops while the clock goes on, and it was worse the faster the clock. Two loops started `cat` 3000 times while a client took every sample at 2 kHz, for 25 to 40 s:
 
 | SPI clock | FIFO reads refused as misread | Samples delivered | Samples lost |
 |---|---|---|---|
@@ -107,7 +130,9 @@ Sampled, the driver reads the part's FIFO instead, on a thread of its own, so no
 
 The cause is in QNX's SPI driver for the Pi 5, `spi-dwc`, not in the wiring: with no processes starting, 8 MHz read 145,570 bursts of up to 12 bytes with 1 wrong. Most likely it feeds the controller from the CPU, and the controller drops chip select when its queue runs dry, so a hold-up of a few microseconds splits a transfer. It also times a transfer out after exactly its nominal length; its log shows `xfer timeout … xtime = 241 us`. Its DMA option is accepted but does nothing on this board. So `imu` keeps the clock at 1 MHz, where a byte takes 8 µs, and guards against what still gets through. A read sends `0xff` as filler, so the second half of a split transfer reads a register rather than writing one: with `0x00` filler, a split read had changed the part's settings. A FIFO entry whose header or timestamp step is wrong is refused, the FIFO is flushed, and the samples missed show as lost.
 
-**The demonstration sensor.** `src/sensor.rs` defines a small temperature sensor's register map on SPI: an identity register, a 16-bit temperature and a control register. It also has a simulated device that answers to the map. `sensor --sim` serves it with no hardware attached, and the checks that need no sensor use it. `sensor --spi <device>` would drive a real part with the same map, but none has been wired, so that path is untested.
+### The demonstration sensor
+
+`src/sensor.rs` defines a small temperature sensor's register map on SPI: an identity register, a 16-bit temperature and a control register. It also has a simulated device that answers to the map. `sensor --sim` serves it with no hardware attached, and the checks that need no sensor use it. `sensor --spi <device>` would drive a real part with the same map, but none has been wired, so that path is untested.
 
 ## Building
 
@@ -142,11 +167,11 @@ Copy `target/aarch64-unknown-qnx/release/{hello,sensor,imu,layout,watch,sensorct
 ./imu-sampled-check.sh  # the IMU at 100 Hz under supervise: poll, no deadline missed, devctl from
                      # Rust and C, zero_gyro, a refused write, SIGKILL recovered, a panic fails one write
 ./imu-fifo-check.sh  # the IMU at 2 kHz through its FIFO: 4000 samples in order, none lost, about 1 g,
-                     # a batch from C, the sampler at priority 20, no deadline missed, no FIFO read misread;
+                     # the latest 40 from C, the sampler at priority 20, no deadline missed, no FIFO read misread;
                      # an unoffered rate refused
 ```
 
-The three IMU checks need the board wired as above and lying still. On a Raspberry Pi 5 running QNX 8.0, all eleven pass. All 99 declarations match the C headers, the drivers' header and io-spi's included. With the IMU at 100 Hz, `poll` woke for 50 new samples in 483.3 ms, no tick missed a deadline, and `zero_gyro` took the gyroscope's rates, each the mean of 20 samples at rest, from -0.493, -0.057 and -0.180 °/s to 0.010, 0.003 and 0.005; the check also proves the rates were off by more than 0.2 °/s before it. At 100 Hz, `poll` woke for 50 new readings in 487.8 ms, and 65 ticks missed no deadline, and `offset_mC -100000` takes a reading of 20750 m°C to -79250.
+The three IMU checks need the board wired as above and lying still. On a Raspberry Pi 5 running QNX 8.0, all eleven pass. All 99 declarations match the C headers, the drivers' header and io-spi's included. With the IMU at 100 Hz, `poll` woke for 50 new samples in 488.5 ms, no tick missed a deadline, and `zero_gyro` took the gyroscope's rates, each the mean of 20 samples at rest, from -0.511, -0.051 and -0.162 °/s to -0.005, 0.008 and -0.014; the check also proves the rates were off by more than 0.2 °/s before it. At 100 Hz, `poll` woke for 50 new readings in 487.3 ms, and 65 ticks missed no deadline, and `offset_mC -100000` takes a reading of 20750 m°C to -79250.
 
 ## The demonstration
 
