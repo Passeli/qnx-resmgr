@@ -58,8 +58,9 @@ Each of the following was checked on the Pi:
 
 ## What's next
 
-- **The IMU's full rate.** It samples at up to 2 kHz; the driver reads it at up to 1000 Hz, two bursts per sample. Its FIFO would cut the transfers further.
-- **Threaded servers.**
+- **Faster than 1 kHz.** With one burst per sample, the IMU at 1000 Hz missed no tick over 3 s on the Pi. The driver goes no faster yet; the part's FIFO would let one transfer carry many samples.
+- **The timer's steady lateness.** At 1000 Hz every tick ran about 780 µs late: no deadline missed, but most of the period gone. Its cause isn't measured yet, and it is the limit above 1 kHz.
+- **Threaded servers.** One thread answers every client and every tick, so a slow request holds up all the others; a pool of threads would not.
 - **More iofunc messages:** directories and `mmap`.
 
 ## Built with
