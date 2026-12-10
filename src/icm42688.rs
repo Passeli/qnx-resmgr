@@ -3,9 +3,17 @@
 //!
 //! A sample is one burst: a single transfer reads all 14 data registers. The
 //! sensor could update them during the burst, so a sample is read until two
-//! bursts in a row agree. When they do, no update landed in either burst. A
-//! sampler sets the output rate no faster than it needs
-//! ([`Icm42688::set_rate_for`]), so fewer updates land between two bursts.
+//! bursts in a row agree. When they do, no update landed in either burst.
+//!
+//! A sampled driver uses the part's FIFO instead ([`Icm42688::start_fifo`],
+//! [`Icm42688::read_fifo`]): the part queues every sample at its output rate,
+//! up to 2 KiB, and the driver empties the queue a few times a second. Each
+//! 16-byte entry holds one sample's acceleration and rotation and a 16-bit
+//! timestamp of the part's clock, so a sample the FIFO dropped shows as a
+//! longer step ([`Timeline`]). The FIFO's registers and entry layout follow
+//! PX4's ICM-42688-P driver and were checked on the board: 118,557 entries in
+//! 60 s at 2 kHz and 8 MHz, every one in bounds at rest. That board's clock
+//! ran 1.2% slow against the Raspberry Pi's: 1976 samples a second at 2 kHz.
 //!
 //! The identity register reads 0x47. A part that reads anything else, or a
 //! different value each time, may be stuck in a bad state. The board this was
@@ -23,7 +31,7 @@
 //! | 0x4f, 0x50 | GYRO_CONFIG0, ACCEL_CONFIG0: full scale and output rate |
 //! | 0x75 | WHO_AM_I |
 
-use crate::spi::SpiBus;
+use crate::spi::{SpiBus, read_registers};
 use std::io;
 
 pub const REG_DEVICE_CONFIG: u8 = 0x11;
@@ -39,17 +47,40 @@ pub const REG_ACCEL_CONFIG0: u8 = 0x50;
 pub const DATA_LEN: usize = 14;
 /// The bursts read after the first, until one equals the burst before it.
 pub const READ_TRIES: u32 = 8;
-/// The output rate codes of GYRO_CONFIG0 and ACCEL_CONFIG0 (full-scale bits
-/// 0) with their rates in Hz, slowest first; the power-on code is 0x06.
-pub const ODR_CODES: [(u8, f32); 7] =
-    [(0x0a, 25.0), (0x09, 50.0), (0x08, 100.0), (0x07, 200.0), (0x0f, 500.0), (0x06, 1000.0), (0x05, 2000.0)];
+/// The output rates the driver offers, in Hz, with their GYRO_CONFIG0 and
+/// ACCEL_CONFIG0 codes (full-scale bits 0), slowest first; the power-on code
+/// is 0x06, 1 kHz.
+pub const RATES: [(u32, u8); 7] = [(25, 0x0a), (50, 0x09), (100, 0x08), (200, 0x07), (500, 0x0f), (1000, 0x06), (2000, 0x05)];
 
-/// The code and rate of the lowest output rate at least twice `sample_hz`,
-/// the highest for a faster sampling.
-pub fn odr_for(sample_hz: u32) -> (u8, f32) {
-    let want = 2.0 * sample_hz as f32;
-    ODR_CODES.into_iter().find(|&(_, hz)| hz >= want).unwrap_or(ODR_CODES[ODR_CODES.len() - 1])
+/// The code of an output rate the driver offers.
+pub fn rate_code(hz: u32) -> Option<u8> {
+    RATES.iter().find(|&&(r, _)| r == hz).map(|&(_, code)| code)
 }
+
+pub const REG_FIFO_CONFIG: u8 = 0x16;
+/// FIFO_MODE 0b11: when full, the FIFO drops new samples until it is read.
+pub const FIFO_STOP_ON_FULL: u8 = 0xc0;
+/// FIFO_COUNTH, then FIFO_COUNTL: the bytes queued, high byte first.
+pub const REG_FIFO_COUNTH: u8 = 0x2e;
+pub const REG_FIFO_DATA: u8 = 0x30;
+pub const REG_SIGNAL_PATH_RESET: u8 = 0x4b;
+pub const FIFO_FLUSH: u8 = 0x02;
+pub const REG_FIFO_CONFIG1: u8 = 0x5f;
+/// FIFO_TEMP_EN, FIFO_GYRO_EN and FIFO_ACCEL_EN: 16-byte entries.
+pub const FIFO_ACCEL_GYRO_TEMP: u8 = 0x07;
+pub const FIFO_ENTRY: usize = 16;
+/// An entry's first byte, its two rate-change bits masked off: accel, gyro and
+/// an ODR timestamp in it.
+pub const FIFO_HEADER: u8 = 0x68;
+pub const FIFO_HEADER_MASK: u8 = 0xfc;
+/// A count this high means the FIFO filled, and samples after it were dropped.
+pub const FIFO_FULL: usize = 2032;
+/// Whole entries a transfer reads: io-spi takes 256 bytes, one of them the
+/// register.
+pub const FIFO_READ: usize = 15 * FIFO_ENTRY;
+/// The part's clock counts in steps of 32/30 µs, so one sample period at `hz`
+/// is 937 500 / `hz` steps: 468.75 at 2 kHz.
+pub const STAMP_STEPS_PER_SECOND: f64 = 937_500.0;
 /// The identity register's value on an ICM-42688-P.
 pub const ID: u8 = 0x47;
 
@@ -124,33 +155,90 @@ impl<B: SpiBus> Icm42688<B> {
     }
 
     pub fn read_reg(&mut self, reg: u8) -> io::Result<u8> {
-        let mut buf = [0x80 | reg, 0];
-        self.bus.transfer(&mut buf)?;
-        Ok(buf[1])
+        let mut b = [0u8; 1];
+        read_registers(&mut self.bus, reg, &mut b)?;
+        Ok(b[0])
     }
 
     pub fn write_reg(&mut self, reg: u8, value: u8) -> io::Result<()> {
         self.bus.transfer(&mut [reg & 0x7f, value])
     }
 
-    /// Sets both sensors' output rate to the lowest one at least twice
-    /// `sample_hz`, at the full scales the counts assume: every sample taken
-    /// that often is a new one, and fewer updates land between two bursts.
-    /// Returns the output rate in Hz.
-    pub fn set_rate_for(&mut self, sample_hz: u32) -> io::Result<f32> {
-        let (code, odr) = odr_for(sample_hz);
+    /// Sets both sensors' output rate, one of [`RATES`], at the full scales
+    /// the counts assume.
+    pub fn set_rate(&mut self, hz: u32) -> io::Result<()> {
+        let code = rate_code(hz)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{hz} Hz is not an output rate this driver offers")))?;
         self.write_reg(REG_GYRO_CONFIG0, code)?;
-        self.write_reg(REG_ACCEL_CONFIG0, code)?;
-        Ok(odr)
+        self.write_reg(REG_ACCEL_CONFIG0, code)
+    }
+
+    /// Sets the output rate and queues every sample in the part's FIFO, to
+    /// be emptied with [`Icm42688::read_fifo`] before it fills: at 2 kHz it
+    /// holds 64 ms. The sensors must be on.
+    pub fn start_fifo(&mut self, hz: u32) -> io::Result<()> {
+        self.set_rate(hz)?;
+        self.write_reg(REG_FIFO_CONFIG1, FIFO_ACCEL_GYRO_TEMP)?;
+        self.write_reg(REG_FIFO_CONFIG, FIFO_STOP_ON_FULL)?;
+        self.flush_fifo()
+    }
+
+    pub fn flush_fifo(&mut self) -> io::Result<()> {
+        self.write_reg(REG_SIGNAL_PATH_RESET, FIFO_FLUSH)
+    }
+
+    /// Every whole entry the FIFO holds, oldest first, and the temperature
+    /// register's reading for them all: the FIFO's own temperature byte is
+    /// coarse. An entry with the wrong header means the reads lost their
+    /// place; the FIFO is flushed so the next read starts on an entry.
+    pub fn read_fifo(&mut self) -> io::Result<FifoRead> {
+        let mut c = [0u8; 2];
+        read_registers(&mut self.bus, REG_FIFO_COUNTH, &mut c)?;
+        let count = usize::from(u16::from_be_bytes(c));
+        let mut left = count - count % FIFO_ENTRY;
+        let mut entries = Vec::with_capacity(left / FIFO_ENTRY);
+        let mut buf = [0u8; FIFO_READ];
+        while left > 0 {
+            let n = left.min(FIFO_READ);
+            read_registers(&mut self.bus, REG_FIFO_DATA, &mut buf[..n])?;
+            for e in buf[..n].chunks_exact(FIFO_ENTRY) {
+                if e[0] & FIFO_HEADER_MASK != FIFO_HEADER {
+                    self.flush_fifo()?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("a FIFO entry's header read {:#04x}, expected {FIFO_HEADER:#04x}; the FIFO was flushed", e[0]),
+                    ));
+                }
+                entries.push(FifoEntry::parse(e));
+            }
+            left -= n;
+        }
+        let temp_c = if entries.is_empty() { None } else { Some(self.temperature()?) };
+        Ok(FifoRead { entries, temp_c, full: count >= FIFO_FULL })
+    }
+
+    /// The temperature register in °C, read until two reads agree.
+    pub fn temperature(&mut self) -> io::Result<f32> {
+        let mut read = || -> io::Result<[u8; 2]> {
+            let mut b = [0u8; 2];
+            read_registers(&mut self.bus, REG_TEMP_DATA1, &mut b)?;
+            Ok(b)
+        };
+        let mut last = read()?;
+        for _ in 0..READ_TRIES {
+            let t = read()?;
+            if t == last {
+                return Ok(f32::from(i16::from_be_bytes(t)) / 132.48 + 25.0);
+            }
+            last = t;
+        }
+        Err(io::Error::new(io::ErrorKind::TimedOut, "the temperature kept changing between reads"))
     }
 
     /// The data registers, in one burst.
     pub fn read_data(&mut self) -> io::Result<[u8; DATA_LEN]> {
-        let mut buf = [0u8; DATA_LEN + 1];
-        buf[0] = 0x80 | REG_TEMP_DATA1;
-        self.bus.transfer(&mut buf)?;
         let mut data = [0u8; DATA_LEN];
-        data.copy_from_slice(&buf[1..]);
+        read_registers(&mut self.bus, REG_TEMP_DATA1, &mut data)?;
         Ok(data)
     }
 
@@ -166,6 +254,91 @@ impl<B: SpiBus> Icm42688<B> {
             last = data;
         }
         Err(io::Error::new(io::ErrorKind::TimedOut, "the data registers kept changing between bursts"))
+    }
+}
+
+/// What one read of the FIFO gave.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FifoRead {
+    pub entries: Vec<FifoEntry>,
+    /// The temperature register when there were entries.
+    pub temp_c: Option<f32>,
+    /// The FIFO had filled: samples after the last entry were dropped.
+    pub full: bool,
+}
+
+/// One FIFO entry: raw counts and the part's 16-bit timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FifoEntry {
+    pub accel: [i16; 3],
+    pub gyro: [i16; 3],
+    pub stamp: u16,
+}
+
+impl FifoEntry {
+    /// An entry's 16 bytes: header, acceleration and rotation x, y, z high
+    /// byte first, the temperature byte, the timestamp high byte first.
+    pub fn parse(e: &[u8]) -> FifoEntry {
+        let v = |i: usize| i16::from_be_bytes([e[i], e[i + 1]]);
+        FifoEntry { accel: [v(1), v(3), v(5)], gyro: [v(7), v(9), v(11)], stamp: u16::from_be_bytes([e[14], e[15]]) }
+    }
+
+    pub fn sample(&self, temp_c: f32) -> Sample {
+        Sample {
+            temp_c,
+            accel_g: self.accel.map(|v| f32::from(v) / ACCEL_LSB_PER_G),
+            gyro_dps: self.gyro.map(|v| f32::from(v) / GYRO_LSB_PER_DPS),
+        }
+    }
+}
+
+/// Numbers the FIFO's samples by their place in the part's schedule. The
+/// timestamp steps by one sample period per entry. The FIFO drops samples
+/// only once it is full, so a longer step is a gap only after a full read;
+/// any other step means the entry was not read whole, and is refused. The
+/// 16-bit timestamp wraps every 70 ms or so: a gap longer than that is
+/// undercounted.
+#[derive(Clone, Debug)]
+pub struct Timeline {
+    steps_per_sample: f64,
+    last: Option<u16>,
+    steps: u64,
+    sequence: u64,
+}
+
+impl Timeline {
+    pub fn new(hz: u32) -> Self {
+        Timeline { steps_per_sample: STAMP_STEPS_PER_SECOND / f64::from(hz.max(1)), last: None, steps: 0, sequence: 0 }
+    }
+
+    /// The next entry's number, from 1, and its time in µs of the part's
+    /// clock since the first entry. `gap` says samples may be missing before
+    /// it: the FIFO had filled. Without it, a step other than one sample
+    /// period is an error, and nothing is counted.
+    pub fn add(&mut self, stamp: u16, gap: bool) -> io::Result<(u64, u64)> {
+        match self.last {
+            None => self.sequence += 1,
+            Some(last) => {
+                let d = stamp.wrapping_sub(last);
+                let periods = (f64::from(d) / self.steps_per_sample).round() as u64;
+                if periods == 0 || (periods > 1 && !gap) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("a FIFO entry's timestamp stepped {d}, {periods} sample periods, with the FIFO never full"),
+                    ));
+                }
+                self.steps += u64::from(d);
+                self.sequence += periods;
+            }
+        }
+        self.last = Some(stamp);
+        Ok((self.sequence, self.steps * 16 / 15))
+    }
+
+    /// The part restarted its clock (it was reset and set up again): the next
+    /// entry takes the next number and the time goes on from the last.
+    pub fn restart(&mut self) {
+        self.last = None;
     }
 }
 
@@ -246,6 +419,119 @@ pub fn simulated(id: u8) -> crate::spi::SimSpiRegisters {
     crate::spi::SimSpiRegisters::new(r)
 }
 
+/// A simulated ICM-42688 with a FIFO: [`simulated`]'s registers, and FIFO
+/// entries made at the configured rate, by [`SimIcm42688::make`] or, with
+/// [`SimIcm42688::in_real_time`], as time passes. It lies flat and still.
+pub struct SimIcm42688 {
+    pub regs: crate::spi::SimSpiRegisters,
+    fifo: std::collections::VecDeque<u8>,
+    steps: f64,
+    clock: Option<(std::time::Instant, u64)>,
+    /// Every register write, in order.
+    pub writes: Vec<(u8, u8)>,
+}
+
+impl SimIcm42688 {
+    pub fn new(id: u8) -> Self {
+        SimIcm42688 { regs: simulated(id), fifo: Default::default(), steps: 0.0, clock: None, writes: Vec::new() }
+    }
+
+    pub fn in_real_time(mut self) -> Self {
+        self.clock = Some((std::time::Instant::now(), 0));
+        self
+    }
+
+    fn reg(&self, r: u8) -> u8 {
+        self.regs.regs[usize::from(r)]
+    }
+
+    /// The output rate while the sensors are on and the FIFO takes samples.
+    fn queuing_at(&self) -> Option<u32> {
+        let on = self.reg(REG_PWR_MGMT0) == PWR_ACCEL_GYRO_LOW_NOISE
+            && self.reg(REG_FIFO_CONFIG1) == FIFO_ACCEL_GYRO_TEMP
+            && self.reg(REG_FIFO_CONFIG) == FIFO_STOP_ON_FULL;
+        let code = self.reg(REG_GYRO_CONFIG0) & 0x0f;
+        RATES.iter().find(|&&(_, c)| c == code).filter(|_| on).map(|&(hz, _)| hz)
+    }
+
+    /// Makes `n` samples at the output rate: queued while the FIFO has room,
+    /// dropped after, their time passing all the same.
+    pub fn make(&mut self, n: u64) {
+        let Some(hz) = self.queuing_at() else { return };
+        for _ in 0..n {
+            self.steps += STAMP_STEPS_PER_SECOND / f64::from(hz);
+            if self.fifo.len() + FIFO_ENTRY > 2048 {
+                continue;
+            }
+            let stamp = (self.steps as u64 % 65_536) as u16;
+            self.fifo.push_back(FIFO_HEADER);
+            for v in [0i16, 0, 2048, 0, 0, 0] {
+                self.fifo.extend(v.to_be_bytes());
+            }
+            self.fifo.push_back(0);
+            self.fifo.extend(stamp.to_be_bytes());
+        }
+    }
+
+    fn catch_up(&mut self) {
+        let Some(hz) = self.queuing_at() else { return };
+        if let Some((start, made)) = self.clock {
+            let due = (start.elapsed().as_secs_f64() * f64::from(hz)) as u64;
+            self.make(due.saturating_sub(made));
+            self.clock = Some((start, due.max(made)));
+        }
+    }
+
+    pub fn queued(&self) -> usize {
+        self.fifo.len()
+    }
+}
+
+impl SpiBus for SimIcm42688 {
+    fn transfer(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        let Some(&cmd) = buf.first() else { return Ok(()) };
+        let reg = cmd & 0x7f;
+        if cmd & 0x80 != 0 {
+            match reg {
+                REG_FIFO_COUNTH => {
+                    self.catch_up();
+                    let c = (self.fifo.len() as u16).to_be_bytes();
+                    buf[0] = 0;
+                    for (i, b) in buf[1..].iter_mut().enumerate() {
+                        *b = c.get(i).copied().unwrap_or(0);
+                    }
+                    return Ok(());
+                }
+                REG_FIFO_DATA => {
+                    buf[0] = 0;
+                    for b in &mut buf[1..] {
+                        *b = self.fifo.pop_front().unwrap_or(0xff);
+                    }
+                    return Ok(());
+                }
+                _ => return self.regs.transfer(buf),
+            }
+        }
+        for (i, &v) in buf[1..].iter().enumerate() {
+            self.writes.push((reg + i as u8, v));
+        }
+        if reg == REG_DEVICE_CONFIG && buf.get(1) == Some(&SOFT_RESET) {
+            // every register to its power-on value: sensors off, FIFO off
+            for (r, v) in [(REG_PWR_MGMT0, 0), (REG_GYRO_CONFIG0, 0x06), (REG_ACCEL_CONFIG0, 0x06), (REG_FIFO_CONFIG1, 0), (REG_FIFO_CONFIG, 0)] {
+                self.regs.regs[usize::from(r)] = v;
+            }
+            self.fifo.clear();
+            return Ok(());
+        }
+        if reg == REG_SIGNAL_PATH_RESET && buf.get(1).is_some_and(|v| v & FIFO_FLUSH != 0) {
+            self.fifo.clear();
+            return Ok(());
+        }
+        self.catch_up();
+        self.regs.transfer(buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,20 +586,110 @@ mod tests {
     }
 
     #[test]
-    fn the_output_rate_is_the_lowest_at_least_twice_the_sampling() {
-        assert_eq!(odr_for(1), (0x0a, 25.0));
-        assert_eq!(odr_for(20), (0x09, 50.0));
-        assert_eq!(odr_for(25), (0x09, 50.0));
-        assert_eq!(odr_for(26), (0x08, 100.0));
-        assert_eq!(odr_for(100), (0x07, 200.0));
-        assert_eq!(odr_for(250), (0x0f, 500.0));
-        assert_eq!(odr_for(1000), (0x05, 2000.0));
-        assert_eq!(odr_for(5000), (0x05, 2000.0));
+    fn only_the_offered_rates_are_set() {
+        assert_eq!(rate_code(100), Some(0x08));
+        assert_eq!(rate_code(2000), Some(0x05));
+        assert_eq!(rate_code(300), None);
         let mut sim = simulated(0x47);
         let mut dev = Icm42688::open(&mut sim).unwrap();
-        assert_eq!(dev.set_rate_for(100).unwrap(), 200.0);
+        dev.set_rate(200).unwrap();
         assert_eq!(sim.regs[usize::from(REG_GYRO_CONFIG0)], 0x07);
         assert_eq!(sim.regs[usize::from(REG_ACCEL_CONFIG0)], 0x07);
+        let mut dev = Icm42688::open(&mut sim).unwrap();
+        assert_eq!(dev.set_rate(300).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_fifo_gives_every_sample_in_order() {
+        let mut sim = SimIcm42688::new(0x47);
+        let mut dev = Icm42688::open(&mut sim).unwrap();
+        dev.start_fifo(2000).unwrap();
+        sim.make(40);
+        let mut dev = Icm42688 { bus: &mut sim, id: ID };
+        let got = dev.read_fifo().unwrap();
+        assert_eq!(got.entries.len(), 40);
+        assert!(!got.full);
+        let s = got.entries[0].sample(got.temp_c.unwrap());
+        assert_eq!(s.accel_g, [0.0, 0.0, 1.0]);
+        assert_eq!(s.temp_c, 25.0);
+        let mut line = Timeline::new(2000);
+        let numbers: Vec<u64> = got.entries.iter().map(|e| line.add(e.stamp, false).unwrap().0).collect();
+        assert_eq!(numbers, (1..=40).collect::<Vec<_>>());
+        assert!(dev.read_fifo().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn a_full_fifo_says_so_and_the_numbers_skip_what_it_dropped() {
+        let mut sim = SimIcm42688::new(0x47);
+        let mut dev = Icm42688::open(&mut sim).unwrap();
+        dev.start_fifo(2000).unwrap();
+        sim.make(200); // room for 128
+        let mut dev = Icm42688 { bus: &mut sim, id: ID };
+        let first = dev.read_fifo().unwrap();
+        assert_eq!((first.entries.len(), first.full), (128, true));
+        sim.make(5);
+        let mut dev = Icm42688 { bus: &mut sim, id: ID };
+        let next = dev.read_fifo().unwrap();
+        let mut line = Timeline::new(2000);
+        let last = first.entries.iter().map(|e| line.add(e.stamp, false).unwrap().0).last().unwrap();
+        // the first entry after a full read may follow a gap
+        let after: Vec<u64> = next.entries.iter().enumerate().map(|(i, e)| line.add(e.stamp, i == 0 && first.full).unwrap().0).collect();
+        assert_eq!(last, 128);
+        // 72 made while it was full were dropped: the next is the 201st
+        assert_eq!(after, vec![201, 202, 203, 204, 205]);
+    }
+
+    #[test]
+    fn a_misaligned_fifo_is_flushed() {
+        let mut sim = SimIcm42688::new(0x47);
+        let mut dev = Icm42688::open(&mut sim).unwrap();
+        dev.start_fifo(1000).unwrap();
+        sim.make(3);
+        let mut b = [0x80 | REG_FIFO_DATA, 0];
+        sim.transfer(&mut b).unwrap(); // one byte read out of place
+        sim.make(1);
+        let mut dev = Icm42688 { bus: &mut sim, id: ID };
+        assert_eq!(dev.read_fifo().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(sim.queued(), 0);
+    }
+
+    #[test]
+    fn the_time_counts_the_parts_clock() {
+        let mut line = Timeline::new(2000);
+        assert_eq!(line.add(65_000, false).unwrap(), (1, 0));
+        // 469 steps of 32/30 µs: 500 µs, across the wrap
+        assert_eq!(line.add(65_000u16.wrapping_add(469), false).unwrap(), (2, 500));
+        line.restart();
+        assert_eq!(line.add(7, false).unwrap(), (3, 500));
+    }
+
+    #[test]
+    fn a_step_that_is_not_one_period_is_refused_unless_the_fifo_filled() {
+        let mut line = Timeline::new(2000);
+        line.add(1000, false).unwrap();
+        // three periods on, with the FIFO never full: the entry was misread
+        assert_eq!(line.add(1000 + 3 * 469, false).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // half a period on: never right
+        assert!(line.add(1000 + 230, true).is_err());
+        // nothing was counted by the refusals; after a full read, a gap is fine
+        assert_eq!(line.add(1000 + 3 * 469, true).unwrap().0, 4);
+    }
+
+    #[test]
+    fn the_driver_writes_only_these_registers() {
+        // INTF_CONFIG0 (0x4c) is not among them: one value of it turns off SPI
+        let mut sim = SimIcm42688::new(0x47);
+        let mut dev = Icm42688::open(&mut sim).unwrap();
+        dev.start_fifo(2000).unwrap();
+        sim.make(3);
+        let mut dev = Icm42688 { bus: &mut sim, id: ID };
+        dev.read_fifo().unwrap();
+        dev.sample().unwrap();
+        dev.soft_reset().unwrap();
+        dev.power_on().unwrap();
+        let allowed = [REG_DEVICE_CONFIG, REG_PWR_MGMT0, REG_GYRO_CONFIG0, REG_ACCEL_CONFIG0, REG_FIFO_CONFIG, REG_FIFO_CONFIG1, REG_SIGNAL_PATH_RESET];
+        assert!(sim.writes.iter().all(|(r, _)| allowed.contains(r)), "{:x?}", sim.writes);
+        assert!(sim.writes.contains(&(REG_FIFO_CONFIG, FIFO_STOP_ON_FULL)));
     }
 
     #[test]

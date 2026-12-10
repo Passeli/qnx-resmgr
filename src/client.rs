@@ -43,6 +43,14 @@ impl SensorClient {
         proto::ImuSample::decode(&buf).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
     }
 
+    /// A sampled IMU driver's samples after `after`, the number of the last
+    /// one the client has (0 for none).
+    pub fn imu_batch(&self, after: u64) -> io::Result<proto::ImuBatch> {
+        let mut buf = proto::ImuBatch::asking(after).encode();
+        self.call(proto::DCMD_IMU_BATCH, &mut buf)?;
+        proto::ImuBatch::decode(&buf).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+    }
+
     pub fn stats(&self) -> io::Result<Stats> {
         let mut buf = [0u8; size_of::<Stats>()];
         self.call(proto::DCMD_SENSOR_STATS, &mut buf)?;

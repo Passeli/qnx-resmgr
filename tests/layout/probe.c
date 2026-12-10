@@ -119,6 +119,15 @@ int main(void) {
     OFF(imu_sample_t, gyro_mdps);
     OFF(imu_sample_t, sequence);
     CONST(DCMD_IMU_SAMPLE);
+    SIZE(imu_record_t);
+    OFF(imu_record_t, sequence);
+    OFF(imu_record_t, time_us);
+    SIZE(imu_batch_t);
+    OFF(imu_batch_t, count);
+    OFF(imu_batch_t, lost);
+    OFF(imu_batch_t, records);
+    CONST(IMU_BATCH_MAX);
+    CONST(DCMD_IMU_BATCH);
 
     SIZE(spi_cfg_t);
     OFF(spi_cfg_t, clock_rate);

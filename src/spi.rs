@@ -10,6 +10,22 @@ pub trait SpiBus {
     fn transfer(&mut self, buf: &mut [u8]) -> io::Result<()>;
 }
 
+/// Reads `out.len()` registers from `reg` on, in the protocol most SPI
+/// sensors use: the register with bit 7 set, then filler while the device
+/// answers. The filler is 0xff, never anything else. A transfer cut in two
+/// (chip select dropped mid-way, as QNX's Pi 5 SPI driver does when it is
+/// held up) makes the device take the rest as a new command: 0xff reads register
+/// 0x7f, where 0x00 would write register 0 and on, and leftover data would
+/// write wherever its first byte pointed.
+pub fn read_registers<B: SpiBus + ?Sized>(bus: &mut B, reg: u8, out: &mut [u8]) -> io::Result<()> {
+    let mut buf = [0xffu8; 256];
+    let buf = buf.get_mut(..1 + out.len()).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    buf[0] = 0x80 | reg;
+    bus.transfer(buf)?;
+    out.copy_from_slice(&buf[1..]);
+    Ok(())
+}
+
 impl<B: SpiBus + ?Sized> SpiBus for Box<B> {
     fn transfer(&mut self, buf: &mut [u8]) -> io::Result<()> {
         (**self).transfer(buf)
@@ -156,6 +172,25 @@ mod tests {
         let mut buf = [0x80 | 0x10, 0, 0, 0];
         dev.transfer(&mut buf).unwrap();
         assert_eq!(buf, [0, 0x10, 0x11, 0x12]);
+    }
+
+    /// Records what each transfer sent.
+    struct Sent(Vec<Vec<u8>>);
+    impl SpiBus for Sent {
+        fn transfer(&mut self, buf: &mut [u8]) -> io::Result<()> {
+            self.0.push(buf.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_read_sends_the_register_then_only_0xff() {
+        let mut bus = Sent(Vec::new());
+        let mut out = [0x55u8; 4];
+        read_registers(&mut bus, 0x30, &mut out).unwrap();
+        read_registers(&mut bus, 0x30, &mut out).unwrap();
+        assert_eq!(bus.0, vec![vec![0xb0, 0xff, 0xff, 0xff, 0xff]; 2]);
+        assert!(read_registers(&mut bus, 0, &mut [0; 256]).is_err());
     }
 
     #[test]

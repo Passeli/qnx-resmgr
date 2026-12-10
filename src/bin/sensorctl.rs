@@ -3,6 +3,10 @@
 //! sensorctl <path> reading        prints `millicelsius <n> offset_mc <n> sequence <n>`
 //! sensorctl <path> imu            prints `temp_mc <n> accel_ug <x y z> gyro_mdps <x y z> sequence <n>`
 //! sensorctl <path> stats          prints the deadline record (a sampled sensor)
+//! sensorctl <path> samples <n>    the next n samples of a sampled IMU, through
+//!                                 DCMD_IMU_BATCH, checked and summed up in one line:
+//!                                 `samples <n> lost <n> sequence <a>..<b> part_hz <r>
+//!                                 wall_hz <r> accel_g <min>..<max>`
 //! sensorctl <path> offset <mc>    sets the calibration offset
 //!
 //! Exits 1 with the errno's text when the driver refuses a command.
@@ -14,7 +18,7 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: sensorctl <path> (reading | imu | stats | offset <millicelsius>)");
+        eprintln!("usage: sensorctl <path> (reading | imu | stats | offset <millicelsius> | samples <n>)");
         exit(2);
     };
     let (Some(path), Some(what)) = (args.first(), args.get(1)) else { usage() };
@@ -37,6 +41,10 @@ fn main() {
                 s.period_us, s.ticks, s.missed, s.late_min_us, s.late_max_us, s.late_mean_us
             )
         }),
+        ("samples", Some(n)) => match n.parse() {
+            Ok(n) => samples(&client, n),
+            Err(_) => usage(),
+        },
         ("offset", Some(mc)) => match mc.parse() {
             Ok(mc) => client.set_offset(mc),
             Err(_) => usage(),
@@ -47,6 +55,54 @@ fn main() {
         eprintln!("sensorctl: {path} {what}: {e}");
         exit(1);
     }
+}
+
+/// Takes the next `want` samples after the latest, in batches, and checks
+/// that each comes once and in order. `part_hz` is the rate by the part's
+/// clock, `wall_hz` by this machine's.
+#[cfg(target_os = "qnx")]
+fn samples(client: &qnx_resmgr::client::SensorClient, want: u64) -> std::io::Result<()> {
+    use std::time::{Duration, Instant};
+    let mut after = client.imu()?.sequence;
+    let start = Instant::now();
+    let mut progress = start;
+    let (mut got, mut lost, mut first, mut times) = (0u64, 0u64, None, (0u64, 0u64));
+    let (mut amin, mut amax) = (f64::MAX, f64::MIN);
+    while got < want {
+        if progress.elapsed() > Duration::from_secs(2) {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{got} of {want} samples, then none for 2 s")));
+        }
+        let b = client.imu_batch(after)?;
+        if b.count > 0 {
+            progress = Instant::now();
+        }
+        lost += u64::from(b.lost);
+        for r in b.records().iter().take((want - got) as usize) {
+            if r.sequence <= after {
+                return Err(std::io::Error::other(format!("sample {} came after {after}", r.sequence)));
+            }
+            after = r.sequence;
+            first.get_or_insert(r.sequence);
+            if got == 0 {
+                times.0 = r.time_us;
+            }
+            times.1 = r.time_us;
+            got += 1;
+            let a = r.accel_ug.map(|v| f64::from(v) / 1e6);
+            let m = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            amin = amin.min(m);
+            amax = amax.max(m);
+        }
+        if b.records().len() < qnx_resmgr::proto::IMU_BATCH_MAX {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let first = first.unwrap_or(0);
+    let part_s = (times.1 - times.0) as f64 / 1e6;
+    let part_hz = if part_s > 0.0 { (after - first) as f64 / part_s } else { 0.0 };
+    let wall_hz = got as f64 / start.elapsed().as_secs_f64();
+    println!("samples {got} lost {lost} sequence {first}..{after} part_hz {part_hz:.1} wall_hz {wall_hz:.1} accel_g {amin:.3}..{amax:.3}");
+    Ok(())
 }
 
 #[cfg(not(target_os = "qnx"))]

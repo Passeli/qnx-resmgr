@@ -10,7 +10,7 @@
 //! | 0x01 | 2 | temperature, signed, high byte first, in 1/256 °C |
 //! | 0x10 | 1 | control: bit 0 starts measuring |
 
-use crate::spi::{SimSpiRegisters, SpiBus};
+use crate::spi::{SimSpiRegisters, SpiBus, read_registers};
 use std::io;
 
 pub const REG_ID: u8 = 0x00;
@@ -46,11 +46,7 @@ impl<B: SpiBus> DemoSensor<B> {
 
     /// The registers from `reg` on, in one transfer.
     fn read(&mut self, reg: u8, out: &mut [u8]) -> io::Result<()> {
-        let mut buf = vec![0u8; 1 + out.len()];
-        buf[0] = 0x80 | reg;
-        self.bus.transfer(&mut buf)?;
-        out.copy_from_slice(&buf[1..]);
-        Ok(())
+        read_registers(&mut self.bus, reg, out)
     }
 }
 

@@ -5,7 +5,10 @@
 
 #[cfg(target_os = "qnx")]
 fn main() {
-    use qnx_resmgr::proto::{DCMD_IMU_SAMPLE, DCMD_SENSOR_READING, DCMD_SENSOR_SET_OFFSET, DCMD_SENSOR_STATS, ImuSample, Reading, Stats};
+    use qnx_resmgr::proto::{
+        DCMD_IMU_BATCH, DCMD_IMU_SAMPLE, DCMD_SENSOR_READING, DCMD_SENSOR_SET_OFFSET, DCMD_SENSOR_STATS, IMU_BATCH_MAX, ImuBatch, ImuRecord,
+        ImuSample, Reading, Stats,
+    };
     use qnx_resmgr::sys::*;
     use std::mem::offset_of;
 
@@ -89,6 +92,15 @@ fn main() {
         ("offset", "imu_sample_t.gyro_mdps", offset_of!(ImuSample, gyro_mdps) as i64),
         ("offset", "imu_sample_t.sequence", offset_of!(ImuSample, sequence) as i64),
         ("const", "DCMD_IMU_SAMPLE", i64::from(DCMD_IMU_SAMPLE)),
+        ("size", "imu_record_t", size_of::<ImuRecord>() as i64),
+        ("offset", "imu_record_t.sequence", offset_of!(ImuRecord, sequence) as i64),
+        ("offset", "imu_record_t.time_us", offset_of!(ImuRecord, time_us) as i64),
+        ("size", "imu_batch_t", size_of::<ImuBatch>() as i64),
+        ("offset", "imu_batch_t.count", offset_of!(ImuBatch, count) as i64),
+        ("offset", "imu_batch_t.lost", offset_of!(ImuBatch, lost) as i64),
+        ("offset", "imu_batch_t.records", offset_of!(ImuBatch, records) as i64),
+        ("const", "IMU_BATCH_MAX", IMU_BATCH_MAX as i64),
+        ("const", "DCMD_IMU_BATCH", i64::from(DCMD_IMU_BATCH)),
         ("size", "spi_cfg_t", size_of::<SpiCfg>() as i64),
         ("offset", "spi_cfg_t.clock_rate", offset_of!(SpiCfg, clock_rate) as i64),
         ("size", "spi_xchng_t", size_of::<SpiXchng>() as i64),
