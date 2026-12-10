@@ -43,7 +43,7 @@ impl<B: SpiBus + ?Sized> SpiBus for &mut B {
 /// following byte with the next register, a write stores the following bytes
 /// from that register on. `before_read` runs before each read transfer, so a
 /// test can move the data the way a running sensor does.
-type BeforeRead = Box<dyn FnMut(&mut [u8; 128])>;
+type BeforeRead = Box<dyn FnMut(&mut [u8; 128]) + Send>;
 
 pub struct SimSpiRegisters {
     pub regs: [u8; 128],
@@ -56,7 +56,7 @@ impl SimSpiRegisters {
         SimSpiRegisters { regs, before_read: None, transfers: 0 }
     }
 
-    pub fn before_read(mut self, f: impl FnMut(&mut [u8; 128]) + 'static) -> Self {
+    pub fn before_read(mut self, f: impl FnMut(&mut [u8; 128]) + Send + 'static) -> Self {
         self.before_read = Some(Box::new(f));
         self
     }

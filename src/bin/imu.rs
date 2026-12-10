@@ -40,7 +40,7 @@ use qnx_resmgr::spi::SpiBus;
 use std::io;
 use std::process::exit;
 
-type Imu = Icm42688<Box<dyn SpiBus>>;
+type Imu = Icm42688<Box<dyn SpiBus + Send>>;
 
 // Off QNX only --print runs, so the serving options go unread.
 #[cfg_attr(not(target_os = "qnx"), allow(dead_code))]
@@ -92,7 +92,7 @@ fn usage() -> ! {
     exit(2);
 }
 
-fn bus(a: &Args) -> io::Result<Box<dyn SpiBus>> {
+fn bus(a: &Args) -> io::Result<Box<dyn SpiBus + Send>> {
     if a.sim {
         return Ok(Box::new(icm42688::SimIcm42688::new(icm42688::ID).in_real_time()));
     }
@@ -144,15 +144,14 @@ mod serve {
     use qnx_resmgr::content::Resource;
     use qnx_resmgr::history::History;
     use qnx_resmgr::icm42688::{self, BiasAverage, Command, Sample, Timeline};
-    use qnx_resmgr::pace::DeadlineStats;
+    use qnx_resmgr::pace::{self, DeadlineStats, Tick};
     use qnx_resmgr::proto::{self, IMU_BATCH_MAX, ImuBatch, ImuRecord, ImuSample};
     use qnx_resmgr::server::Server;
-    use std::cell::RefCell;
     use std::io;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex, MutexGuard};
     use std::time::Duration;
 
-    /// How often the timer empties the FIFO at most.
+    /// How often the sampler empties the FIFO at most.
     const DRAIN_HZ: u32 = 100;
     /// Fresh reads a `zero_gyro` averages when not sampled; sampled, it takes
     /// the samples of the next half second.
@@ -162,12 +161,10 @@ mod serve {
     /// The seconds of samples kept for `DCMD_IMU_BATCH`.
     const HISTORY_SECONDS: u32 = 2;
 
-    /// The driver's state. The server has one thread, so the timer's tick
-    /// and the paths share it without a lock.
-    struct State {
-        imu: Imu,
-        /// The sensor's output rate when a timer empties its FIFO.
-        rate: Option<u32>,
+    /// What the requests and the sampler share. The sampler takes the lock
+    /// only to hand over a tick's samples, never while it reads the sensor,
+    /// so a request waits microseconds at most.
+    struct Shared {
         /// The latest sample, before the bias comes off.
         latest: Option<Result<Sample, String>>,
         bias: [f32; 3],
@@ -175,74 +172,135 @@ mod serve {
         zeroing: Option<BiasAverage>,
         /// The latest sample's number when sampled, a count of reads otherwise.
         sequence: u64,
-        timeline: Timeline,
         /// Every recent sample, before the bias, with its time in µs.
         history: History<(Sample, u64)>,
         stats: DeadlineStats,
-        /// The ticks whose read of the sensor failed.
-        read_errors: u64,
-        /// The ticks that found the FIFO full.
-        fills: u64,
-        /// The last read found the FIFO full: samples may be missing before
-        /// the next entry.
-        was_full: bool,
-        /// The ticks in a row that found the FIFO empty.
-        empty: u32,
+    }
+
+    struct Driver {
+        /// The sensor. Sampled, the sampler thread reads it, and a request
+        /// touches it only to inject a fault; otherwise each read takes a
+        /// fresh sample.
+        imu: Mutex<Imu>,
+        shared: Mutex<Shared>,
+        /// The sensor's output rate when the sampler empties its FIFO.
+        rate: Option<u32>,
         faults: bool,
     }
 
-    impl State {
-        /// The sample a read gives, before the bias: the latest one when
-        /// sampled, a fresh one otherwise.
-        fn raw(&mut self) -> io::Result<Sample> {
+    /// A lock whose holder panicked is still good: each holder leaves the
+    /// data whole between statements that could panic.
+    fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    impl Driver {
+        /// The sample a read gives, bias off, and its number: the latest one
+        /// when sampled, a fresh one otherwise.
+        fn sample(&self) -> io::Result<(Sample, u64)> {
             if self.rate.is_none() {
-                self.sequence += 1;
-                return self.imu.sample();
+                let raw = lock(&self.imu).sample();
+                let mut s = lock(&self.shared);
+                s.sequence += 1;
+                return Ok((raw?.less_bias(s.bias), s.sequence));
             }
-            match &self.latest {
+            let s = lock(&self.shared);
+            match &s.latest {
                 None => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-                Some(Ok(s)) => Ok(*s),
+                Some(Ok(raw)) => Ok((raw.less_bias(s.bias), s.sequence)),
                 Some(Err(e)) => Err(io::Error::other(e.clone())),
             }
         }
 
-        fn sample(&mut self) -> io::Result<Sample> {
-            Ok(self.raw()?.less_bias(self.bias))
-        }
-
-        /// A failed tick keeps the last good sample for the readers; only a
-        /// driver with none serves the error.
-        fn failed(&mut self, tick: u64, e: &io::Error) {
-            self.read_errors += 1;
-            eprintln!("imu: tick {tick}: {e} ({} failed reads so far)", self.read_errors);
-            if !matches!(self.latest, Some(Ok(_))) {
-                self.latest = Some(Err(e.to_string()));
+        /// The samples after `after`, bias off, as `DCMD_IMU_BATCH` gives them.
+        fn batch(&self, after: u64) -> ImuBatch {
+            let s = lock(&self.shared);
+            let (got, lost) = s.history.after(after, IMU_BATCH_MAX);
+            let mut b = ImuBatch::asking(after);
+            b.count = got.len() as u32;
+            b.lost = u32::try_from(lost).unwrap_or(u32::MAX);
+            for (r, (number, (raw, time_us))) in b.records.iter_mut().zip(got) {
+                *r = ImuRecord::of(&raw.less_bias(s.bias), number, time_us);
             }
+            b
+        }
+    }
+
+    /// The sampler thread's own state: what it needs to read the FIFO.
+    struct Sampler {
+        driver: Arc<Driver>,
+        rate: u32,
+        timeline: Timeline,
+        /// The ticks whose read of the sensor failed.
+        read_errors: u64,
+        /// The ticks that found the FIFO full.
+        fills: u64,
+        /// The last read found the FIFO full, or was dropped: samples may be
+        /// missing before the next entry.
+        was_full: bool,
+        /// The ticks in a row that found the FIFO empty.
+        empty: u32,
+    }
+
+    impl Sampler {
+        /// Empties the FIFO and hands its samples over; true when any came.
+        fn tick(&mut self, tick: &Tick) -> bool {
+            let mut came = Vec::new();
+            let mut errors = Vec::new();
+            {
+                let driver = Arc::clone(&self.driver);
+                let mut imu = lock(&driver.imu);
+                self.drain(&mut imu, tick.index, &mut came, &mut errors);
+            }
+            let mut s = lock(&self.driver.shared);
+            s.stats = tick.stats;
+            for &(number, time_us, raw) in &came {
+                if let Some(bias) = s.zeroing.as_mut().and_then(|avg| avg.add(raw.gyro_dps)) {
+                    s.bias = bias;
+                    s.zeroing = None;
+                }
+                s.history.push(number, (raw, time_us));
+                s.latest = Some(Ok(raw));
+                s.sequence = number;
+            }
+            // a failed tick keeps the last good sample for the readers; only
+            // a driver with none serves the error
+            if let Some(e) = errors.last()
+                && !matches!(s.latest, Some(Ok(_)))
+            {
+                s.latest = Some(Err(e.to_string()));
+            }
+            drop(s);
+            for e in errors {
+                self.read_errors += 1;
+                eprintln!("imu: tick {}: {e} ({} failed reads so far)", tick.index, self.read_errors);
+            }
+            !came.is_empty()
         }
 
-        /// Empties the FIFO; true when samples came. A running sensor queues
-        /// at least one sample per tick, so FROZEN_TICKS empty ticks in a row
-        /// mean it stopped: a part that reset (a brief loss of power, say)
-        /// comes back with its sensors and its FIFO off. It is set up again.
-        fn drain(&mut self, tick: u64, rate: u32) -> bool {
-            let read = match self.imu.read_fifo() {
+        /// Reads the FIFO. A running sensor queues at least one sample per
+        /// tick, so FROZEN_TICKS empty ticks in a row mean it stopped: a part
+        /// that reset (a brief loss of power, say) comes back with its sensors
+        /// and its FIFO off. It is set up again.
+        fn drain(&mut self, imu: &mut Imu, tick: u64, came: &mut Vec<(u64, u64, Sample)>, errors: &mut Vec<io::Error>) {
+            let read = match imu.read_fifo() {
                 Ok(read) => read,
                 Err(e) => {
                     // a misread FIFO was flushed: samples are missing before the next entry
                     self.was_full = true;
-                    self.failed(tick, &e);
-                    return false;
+                    errors.push(e);
+                    return;
                 }
             };
             let Some(temp_c) = read.temp_c else {
                 self.empty += 1;
                 if self.empty >= FROZEN_TICKS {
                     self.empty = 0;
-                    if let Err(e) = self.restart(tick, rate) {
-                        self.failed(tick, &e);
+                    if let Err(e) = self.restart(imu, tick) {
+                        errors.push(e);
                     }
                 }
-                return false;
+                return;
             };
             self.empty = 0;
             if read.full {
@@ -250,90 +308,70 @@ mod serve {
                 eprintln!("imu: tick {tick}: the FIFO had filled, and samples were dropped ({} times so far)", self.fills);
             }
             let mut gap = std::mem::replace(&mut self.was_full, read.full);
-            let mut came = false;
             for e in &read.entries {
                 let (number, time_us) = match self.timeline.add(e.stamp, gap) {
                     Ok(at) => at,
                     Err(e) => {
                         // the entries from here on were not read whole
-                        let flushed = self.imu.flush_fifo();
-                        self.failed(tick, &io::Error::new(e.kind(), format!("{e}; the rest of the read was dropped and the FIFO flushed")));
-                        if let Err(f) = flushed {
-                            self.failed(tick, &f);
+                        errors.push(io::Error::new(e.kind(), format!("{e}; the rest of the read was dropped and the FIFO flushed")));
+                        if let Err(f) = imu.flush_fifo() {
+                            errors.push(f);
                         }
                         self.was_full = true;
-                        return came;
+                        return;
                     }
                 };
                 gap = false;
-                came = true;
-                let raw = e.sample(temp_c);
-                if let Some(bias) = self.zeroing.as_mut().and_then(|avg| avg.add(raw.gyro_dps)) {
-                    self.bias = bias;
-                    self.zeroing = None;
-                }
-                self.history.push(number, (raw, time_us));
-                self.latest = Some(Ok(raw));
-                self.sequence = number;
+                came.push((number, time_us, e.sample(temp_c)));
             }
-            came
         }
 
-        fn restart(&mut self, tick: u64, rate: u32) -> io::Result<()> {
-            let pwr = self.imu.read_reg(icm42688::REG_PWR_MGMT0)?;
+        fn restart(&mut self, imu: &mut Imu, tick: u64) -> io::Result<()> {
+            let pwr = imu.read_reg(icm42688::REG_PWR_MGMT0)?;
             eprintln!(
                 "imu: tick {tick}: the sensor's output has not changed for {FROZEN_TICKS} ticks (its FIFO is empty, PWR_MGMT0 reads {pwr:#04x}); turning it on again"
             );
-            self.imu.power_on()?;
-            self.imu.start_fifo(rate)?;
+            imu.power_on()?;
+            imu.start_fifo(self.rate)?;
             self.timeline.restart();
             Ok(())
         }
-
-        /// The samples after `after`, bias off, as `DCMD_IMU_BATCH` gives them.
-        fn batch(&self, after: u64) -> ImuBatch {
-            let (got, lost) = self.history.after(after, IMU_BATCH_MAX);
-            let mut b = ImuBatch::asking(after);
-            b.count = got.len() as u32;
-            b.lost = u32::try_from(lost).unwrap_or(u32::MAX);
-            for (r, (number, (raw, time_us))) in b.records.iter_mut().zip(got) {
-                *r = ImuRecord::of(&raw.less_bias(self.bias), number, time_us);
-            }
-            b
-        }
     }
 
-    struct ImuPath(Rc<RefCell<State>>);
+    struct ImuPath(Arc<Driver>);
 
     impl Resource for ImuPath {
         fn content(&mut self) -> io::Result<Vec<u8>> {
-            Ok(self.0.borrow_mut().sample()?.line().into_bytes())
+            Ok(self.0.sample()?.0.line().into_bytes())
         }
         fn writable(&self) -> bool {
             true
         }
         fn write(&mut self, data: &[u8]) -> io::Result<()> {
-            let mut s = self.0.borrow_mut();
-            if s.faults && data.strip_suffix(b"\n").unwrap_or(data) == b"panic" {
+            let d = &self.0;
+            let word = data.strip_suffix(b"\n").unwrap_or(data);
+            if d.faults && word == b"panic" {
                 panic!("fault injection: a panic inside a write request");
             }
-            if s.faults && data.strip_suffix(b"\n").unwrap_or(data) == b"sensor_reset" {
-                return s.imu.soft_reset();
+            if d.faults && word == b"sensor_reset" {
+                return lock(&d.imu).soft_reset();
             }
             match icm42688::parse_command(data)? {
-                Command::ZeroGyro => match s.rate {
-                    Some(rate) => s.zeroing = Some(BiasAverage::new(rate / 2)),
+                Command::ZeroGyro => match d.rate {
+                    Some(rate) => lock(&d.shared).zeroing = Some(BiasAverage::new(rate / 2)),
                     None => {
                         let mut avg = BiasAverage::new(ZERO_READS);
-                        loop {
-                            if let Some(bias) = avg.add(s.imu.sample()?.gyro_dps) {
-                                s.bias = bias;
-                                break;
+                        let mut imu = lock(&d.imu);
+                        let bias = loop {
+                            if let Some(bias) = avg.add(imu.sample()?.gyro_dps) {
+                                break bias;
                             }
-                        }
+                        };
+                        lock(&d.shared).bias = bias;
                     }
                 },
                 Command::ResetGyro => {
+                    let mut s = lock(&d.shared);
                     s.bias = [0.0; 3];
                     s.zeroing = None;
                 }
@@ -341,28 +379,28 @@ mod serve {
             Ok(())
         }
         fn devctl(&mut self, dcmd: i32, input: &[u8]) -> io::Result<Vec<u8>> {
-            let mut s = self.0.borrow_mut();
-            let sampled = s.rate.is_some();
+            let d = &self.0;
+            let sampled = d.rate.is_some();
             match dcmd {
                 proto::DCMD_IMU_SAMPLE => {
-                    let sample = s.sample()?;
-                    Ok(ImuSample::of(&sample, s.sequence).encode())
+                    let (sample, number) = d.sample()?;
+                    Ok(ImuSample::of(&sample, number).encode())
                 }
                 proto::DCMD_IMU_BATCH if sampled => {
                     let asked = ImuBatch::decode(input).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-                    Ok(s.batch(asked.after).encode())
+                    Ok(d.batch(asked.after).encode())
                 }
-                proto::DCMD_SENSOR_STATS if sampled => Ok(proto::Stats::of(&s.stats).encode()),
+                proto::DCMD_SENSOR_STATS if sampled => Ok(proto::Stats::of(&lock(&d.shared).stats).encode()),
                 _ => Err(io::Error::from(io::ErrorKind::Unsupported)),
             }
         }
     }
 
-    struct StatsPath(Rc<RefCell<State>>);
+    struct StatsPath(Arc<Driver>);
 
     impl Resource for StatsPath {
         fn content(&mut self) -> io::Result<Vec<u8>> {
-            Ok(self.0.borrow().stats.line().into_bytes())
+            Ok(lock(&self.0.shared).stats.line().into_bytes())
         }
     }
 
@@ -376,43 +414,50 @@ mod serve {
         }
         let access = a.access.unwrap_or(Access::default_for(true));
         let rate = a.rate.unwrap_or(1);
-        let state = Rc::new(RefCell::new(State {
-            imu,
+        let driver = Arc::new(Driver {
+            imu: Mutex::new(imu),
+            shared: Mutex::new(Shared {
+                latest: None,
+                bias: [0.0; 3],
+                zeroing: None,
+                sequence: 0,
+                history: History::new((HISTORY_SECONDS * rate) as usize),
+                stats: DeadlineStats::default(),
+            }),
             rate: a.rate,
-            latest: None,
-            bias: [0.0; 3],
-            zeroing: None,
-            sequence: 0,
-            timeline: Timeline::new(rate),
-            history: History::new((HISTORY_SECONDS * rate) as usize),
-            stats: DeadlineStats::default(),
-            read_errors: 0,
-            fills: 0,
-            was_full: false,
-            empty: 0,
             faults: a.faults,
-        }));
+        });
         let path = a.path.as_str();
         let serve = || -> io::Result<std::convert::Infallible> {
             let mut server = Server::new()?;
             let mut note = String::new();
             match a.rate {
-                None => server.attach_with(path, ImuPath(state.clone()), access)?,
+                None => server.attach_with(path, ImuPath(Arc::clone(&driver)), access)?,
                 Some(rate) => {
-                    let live = server.attach_live_with(path, ImuPath(state.clone()), access)?;
-                    server.attach(&format!("{path}-stats"), StatsPath(state.clone()))?;
+                    let live = server.attach_live_with(path, ImuPath(Arc::clone(&driver)), access)?;
+                    server.attach(&format!("{path}-stats"), StatsPath(Arc::clone(&driver)))?;
+                    // the sampler wakes the clients through the server's thread
+                    let waker = server.on_wake(move || live.changed())?;
                     let drain_hz = rate.min(DRAIN_HZ);
-                    let shared = state.clone();
-                    server.every(Duration::from_secs(1) / drain_hz, move |tick| {
-                        let mut s = shared.borrow_mut();
-                        s.stats = tick.stats;
-                        let came = s.drain(tick.index, rate);
-                        drop(s);
-                        if came {
-                            live.changed();
-                        }
+                    let mut sampler = Sampler {
+                        driver: Arc::clone(&driver),
+                        rate,
+                        timeline: Timeline::new(rate),
+                        read_errors: 0,
+                        fills: 0,
+                        was_full: false,
+                        empty: 0,
+                    };
+                    std::thread::Builder::new().name("sampler".into()).spawn(move || {
+                        pace::run_every(Duration::from_secs(1) / drain_hz, |tick| {
+                            if sampler.tick(tick)
+                                && let Err(e) = waker.wake()
+                            {
+                                eprintln!("imu: tick {}: waking the clients: {e}", tick.index);
+                            }
+                        })
                     })?;
-                    note = format!(": every sample at {rate} Hz through the FIFO, emptied {drain_hz} times a second");
+                    note = format!(": every sample at {rate} Hz through the FIFO, emptied {drain_hz} times a second by its own thread");
                 }
             }
             eprintln!("imu: serving {path} (identity {id:#04x}){note}");

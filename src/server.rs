@@ -9,6 +9,10 @@
 //!   when [`Path::changed`] is called and it has not read since.
 //! - [`Server::every`] runs a closure at a fixed rate from a QNX timer, on the
 //!   server's one thread, with each tick's lateness against the schedule.
+//! - [`Server::on_wake`] runs a closure on the server's thread whenever
+//!   another thread calls [`Waker::wake`]: a thread that does slow work, such
+//!   as reading a sensor, wakes clients through it without holding up any
+//!   request.
 //! - A panic in a resource or a tick ends that one request or tick, and the
 //!   server goes on.
 
@@ -69,6 +73,26 @@ impl Path {
 struct Timer {
     pace: Pace,
     tick: Box<dyn FnMut(&Tick)>,
+}
+
+/// Runs a closure on the server's thread, from any thread: see
+/// [`Server::on_wake`].
+#[derive(Clone, Copy, Debug)]
+pub struct Waker {
+    coid: c_int,
+    code: c_int,
+}
+
+impl Waker {
+    /// Queues a call of the closure on the server's thread, after the request
+    /// it is answering, and returns at once. The call runs at this thread's
+    /// priority.
+    pub fn wake(&self) -> io::Result<()> {
+        if unsafe { sys::MsgSendPulse(self.coid, -1, self.code, 0) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 pub struct Server {
@@ -190,6 +214,26 @@ impl Server {
             }
         }
         Ok(())
+    }
+
+    /// Returns a [`Waker`], which any thread may use to have `f` run on the
+    /// server's thread, between requests. `f` may touch what the requests
+    /// touch, such as a [`Path`], with no lock.
+    pub fn on_wake(&mut self, f: impl FnMut() + 'static) -> io::Result<Waker> {
+        let handle: Box<Box<dyn FnMut()>> = Box::new(Box::new(f));
+        let handle = Box::into_raw(handle);
+        unsafe {
+            let code = sys::pulse_attach(self.dpp, sys::MSG_FLAG_ALLOC_PULSE, 0, on_wake_pulse, handle.cast());
+            if code == -1 {
+                drop(Box::from_raw(handle));
+                return Err(io::Error::last_os_error());
+            }
+            let coid = sys::message_connect(self.dpp, sys::MSG_FLAG_SIDE_CHANNEL);
+            if coid == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Waker { coid, code })
+        }
     }
 
     /// Answers requests and ticks, one at a time, until a dispatch call fails.
@@ -377,6 +421,15 @@ unsafe extern "C" fn io_close_ocb(ctp: sys::Ctp, reserved: *mut c_void, ocb: *mu
         sys::iofunc_notify_remove(ctp, (&raw mut (*core).notify).cast());
         sys::iofunc_close_ocb_default(ctp, reserved, ocb)
     }
+}
+
+/// A [`Waker`]'s pulse: runs its closure.
+unsafe extern "C" fn on_wake_pulse(_ctp: *mut c_void, _code: c_int, _flags: c_uint, handle: *mut c_void) -> c_int {
+    unsafe {
+        let f = &mut *handle.cast::<Box<dyn FnMut()>>();
+        let _ = catch_unwind(AssertUnwindSafe(f));
+    }
+    0
 }
 
 /// A timer pulse: records the tick against the schedule and runs its closure.

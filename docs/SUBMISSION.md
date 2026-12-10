@@ -26,7 +26,7 @@ Each of the following was checked on the Pi:
 - **Writes arrive whole, or are refused with the reason.** `echo zero_gyro > /dev/imu0` calibrates the gyroscope; a bad command gets `EINVAL`.
 - **Fixed-rate sampling from a QNX timer, with a deadline record.** The IMU at 100 Hz missed no deadline, with 99 to 139 µs of lateness.
 - **`poll` and `select` wake a client for each new sample.**
-- **Every sample at 2 kHz.** The part queues its samples in a FIFO, the driver empties it 100 times a second, and a client asks for every sample after the last one it has. 4000 came in order with none lost, timed by the part's own clock.
+- **Every sample at 2 kHz.** The part queues its samples in a FIFO, a thread of the driver's own empties it 100 times a second, and a client asks for every sample after the last one it has. 4000 came in order with none lost, timed by the part's own clock. No request waits for SPI: the longest of 1.7 million took 29 µs.
 - **A typed devctl interface, declared once for Rust and once for C.** Both declarations are checked against each other on the target. A C program reads the IMU from the Rust driver.
 - **Crash recovery.** We killed the IMU driver with `SIGKILL` mid-run: `supervise` restarted it, and the client reconnected after a 115 to 120 ms gap. A panic inside one request fails that request only, with `EIO`, and the driver keeps serving.
 - **Permissions like a file's.** A path is served with a mode, owner and group; on the Pi a user outside the writers' group gets `Permission denied`.
@@ -36,7 +36,7 @@ Each of the following was checked on the Pi:
 
 - **The C interface by hand.** The declarations are written by hand in `src/sys.rs` instead of generated. The program `layout` prints every size, offset and constant the Rust side assumes. A small C program, compiled with `qcc` against the real QNX headers, prints the same names. A check on the target fails on any difference; all 98 match.
 - **No unsafe code in a driver.** All unsafe code sits in two files.
-- **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the SPI simulation, the IMU driver against a simulated IMU) run 54 tests on a Linux machine.
+- **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the SPI simulation, the IMU driver against a simulated IMU) run 55 tests on a Linux machine.
 - **Target checks.** Eleven shell checks run on the Pi as root, three of them on the real IMU.
 - **Toolchain.** QNX SDP 8.0 with the Ferrocene Rust toolchain, target `aarch64-unknown-qnx`.
 
@@ -44,6 +44,7 @@ Each of the following was checked on the Pi:
 
 - **The sensor wasn't what its label said.** The IMU board never answered on I2C: a scan of every address, through QNX's driver and by driving the pins in software, found nothing. Its maker's page calls it an SPI board. On SPI it answered, but with an identity of `0x4c` where the ICM-42688-P has `0x47`, and its multi-byte reads returned bytes that differ from the same registers read one at a time. Driving SPI in software gave the same wrong bytes, which cleared QNX's SPI driver. So the driver read one register per transfer. Later the identity began to change from read to read. Rebooting the Pi restarted the part, and since then it reads `0x47` and its bursts match the registers read one at a time. The part had most likely been stuck in a bad state since bring-up. The driver now reads a sample in one burst, reading again until two bursts agree so a sample can't tear.
 - **SPI reads that broke when processes started.** Reading every sample at 2 kHz, the driver lost a third of them at an 8 MHz SPI clock whenever other processes were starting, even at a higher priority. The bad reads were all zeros from some byte on: the part had stopped answering mid-transfer, as it does when chip select drops. Most likely QNX's SPI driver for the Pi 5 feeds the controller from the CPU, so a few microseconds' hold-up splits a transfer; its DMA option does nothing on this board. With `0x00` as filler, a split read had even rewritten the part's settings. The driver now sends `0xff` as filler, so a split read can only read, refuses an entry whose header or timestamp is wrong, and runs SPI at 1 MHz, where the same load lost no sample in 40,000.
+- **Requests waiting behind the sensor.** At 1 MHz, emptying the FIFO took about 3 ms of every 10 ms tick, on the server's one thread, so one request per tick waited up to 2.8 ms. The SPI reads moved to a thread of their own, which hands each tick's samples over under a lock held for microseconds and wakes waiting clients through a pulse to the server's thread. The longest wait fell to 29 µs, and the requests answered rose by 30%.
 - **Finding a dead driver.** A `poll` on a dead driver's connection never returns ready; it only times out. The client therefore touches the connection between short polls to notice that the driver is gone.
 - **Timer pulses.** We put them on the server's own channel, so ticks and client requests take turns on one thread and share state without a lock.
 - **The C library's write default.** `iofunc`'s default handler for a write accepts it and drops the data. The crate refuses writes unless the resource opts in.
@@ -62,8 +63,8 @@ Each of the following was checked on the Pi:
 ## What's next
 
 - **An SPI driver that holds chip select.** A fix in QNX's Pi 5 SPI driver, by DMA or by driving chip select as a GPIO, would let the clock go back up with no loss under load. We would report its fault, and its timeout of exactly a transfer's nominal length, to QNX.
-- **The timer's steady lateness.** Ticks run a steady 100 to 780 µs late, differing between runs: no deadline missed, and the FIFO makes it harmless to sampling, but its cause isn't measured yet.
-- **Threaded servers.** One thread answers every client and every tick, so a slow request holds up all the others; a pool of threads would not.
+- **The timer's steady lateness.** Ticks run a steady 60 to 780 µs late, differing between runs: no deadline missed, and the FIFO makes it harmless to sampling, but its cause isn't measured yet.
+- **Threaded servers.** The IMU's sensor reads have their own thread, but one thread still answers every client, so a slow request would hold up the others, and a high-priority client waits behind a low-priority one. A pool of threads would not. The sampler thread could also run at a set priority, above the clients'.
 - **More iofunc messages:** directories and `mmap`.
 
 ## Built with

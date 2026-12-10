@@ -242,6 +242,8 @@ unsafe extern "C" {
     pub fn pulse_attach(dpp: Dispatch, flags: c_int, code: c_int, func: PulseHandler, handle: *mut c_void) -> c_int;
     pub fn message_connect(dpp: Dispatch, flags: c_int) -> c_int;
     pub fn timer_create(clock: c_int, evp: *mut SigEvent, timerid: *mut c_int) -> c_int;
+    /// Sends a pulse on a connection; a priority of -1 is the caller's.
+    pub fn MsgSendPulse(coid: c_int, priority: c_int, code: c_int, value: c_int) -> c_int;
     pub fn timer_settime(timerid: c_int, flags: c_int, value: *const Itimerspec, ovalue: *mut Itimerspec) -> c_int;
     pub fn poll(fds: *mut PollFd, nfds: c_uint, timeout_ms: c_int) -> c_int;
     /// Returns EOK or an errno value; it does not set `errno`.

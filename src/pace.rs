@@ -82,6 +82,29 @@ impl Pace {
     pub fn stats(&self) -> DeadlineStats {
         self.stats
     }
+
+    /// When the next tick is due.
+    pub fn next_due(&self) -> Instant {
+        self.start + self.stats.period.saturating_mul(u32::try_from(self.stats.ticks + 1).unwrap_or(u32::MAX))
+    }
+}
+
+/// Calls `tick` every `period` on the calling thread, forever, sleeping until
+/// each tick is due. A tick that runs late does not move the ones after it; a
+/// thread that falls behind runs the ticks it owes back to back. A panic in
+/// `tick` ends that tick only.
+pub fn run_every(period: Duration, mut tick: impl FnMut(&Tick)) -> ! {
+    let mut pace = Pace::new(period, Instant::now());
+    loop {
+        let due = pace.next_due();
+        let mut now = Instant::now();
+        while now < due {
+            std::thread::sleep(due - now);
+            now = Instant::now();
+        }
+        let t = pace.tick(now);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick(&t)));
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +146,15 @@ mod tests {
         p.tick(t0 + 30 * MS); // the third, due at 30, on time
         let s = p.stats();
         assert_eq!((s.ticks, s.missed), (3, 1));
+    }
+
+    #[test]
+    fn the_next_tick_is_due_on_the_schedule() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(10 * MS, t0);
+        assert_eq!(p.next_due(), t0 + 10 * MS);
+        p.tick(t0 + 17 * MS);
+        assert_eq!(p.next_due(), t0 + 20 * MS);
     }
 
     #[test]
