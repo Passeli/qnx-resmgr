@@ -1,7 +1,8 @@
 #!/bin/sh
 # Runs on the QNX target as root: serves the simulated demonstration sensor
 # sampled by a timer at 100 Hz, waits for 50 new readings with ./watch (poll),
-# reads the sampler's deadline record and stops the server. Exit 0 only when
+# reads the sampler's deadline record and stops the server; then serves it under
+# /dev/sensors/ and lists that as a directory. Exit 0 only when
 # every check passed.
 cd "$(dirname "$0")" || exit 2
 [ "$(id -u)" = 0 ] || { echo "run this as root"; exit 2; }
@@ -31,4 +32,16 @@ slay -f sensor > /dev/null 2>&1
 sleep 0.3
 if [ -e /dev/sensor0 ] || [ -e /dev/sensor0-stats ]; then echo "FAIL: a path is still there after the server stopped"; fail=1; else echo "ok: both paths go with the server"; fi
 cat sampled.err
+
+# one server's paths under a common prefix list as a directory, with no
+# directory code: the path manager answers for it
+./sensor --sim --rate-hz 100 /dev/sensors/temp0 > sampled.err 2>&1 &
+n=0; while [ ! -e /dev/sensors/temp0-stats ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done
+names=$(echo $(ls /dev/sensors))
+[ "$names" = "temp0 temp0-stats" ] && echo "ok: ls /dev/sensors lists $names" || { echo "FAIL: ls /dev/sensors: '$names'"; fail=1; }
+ls -ld /dev/sensors | grep -q '^d' && echo "ok: /dev/sensors is a directory" || { echo "FAIL: $(ls -ld /dev/sensors)"; fail=1; }
+grep -q temperature_mC /dev/sensors/temp0 && echo "ok: /dev/sensors/temp0 reads" || { echo "FAIL: /dev/sensors/temp0 did not read"; fail=1; }
+slay -f sensor > /dev/null 2>&1
+sleep 0.3
+[ -e /dev/sensors ] && { echo "FAIL: /dev/sensors is still there after the server stopped"; fail=1; } || echo "ok: the directory goes with the server"
 exit $fail

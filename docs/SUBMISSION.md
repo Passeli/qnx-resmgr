@@ -64,7 +64,7 @@ Each of the following was checked on the Pi:
 
 - **An SPI driver that holds chip select.** A fix in QNX's Pi 5 SPI driver, by DMA or by driving chip select as a GPIO, would let the clock go back up with no loss under load. We would report its fault, and its timeout of exactly a transfer's nominal length, to QNX.
 - **Threaded servers.** The IMU's sensor reads have their own thread, but one thread still answers every client, so a slow request would hold up the others, and a high-priority client waits behind a low-priority one. A pool of threads would not.
-- **More iofunc messages:** directories and `mmap`.
+- **More iofunc messages:** `mmap`, so a client can read the latest sample from shared memory with no message at all.
 
 ## Built with
 
