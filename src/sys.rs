@@ -240,6 +240,11 @@ unsafe extern "C" {
     pub fn iofunc_notify(ctp: Ctp, msg: *mut c_void, nop: *mut IofuncNotify, trig: c_int, notifycnts: *const c_int, armed: *mut c_int) -> c_int;
     pub fn iofunc_notify_trigger(nop: *mut IofuncNotify, cnt: c_int, index: c_int);
     pub fn iofunc_notify_remove(ctp: Ctp, nop: *mut IofuncNotify);
+    /// Locks a path's attribute block, the lock the library holds around each
+    /// I/O request to the path. It counts: a thread holding it may take it
+    /// again, and must release it as many times. Returns EOK or an errno value.
+    pub fn iofunc_attr_lock(attr: *mut IofuncAttr) -> c_int;
+    pub fn iofunc_attr_unlock(attr: *mut IofuncAttr) -> c_int;
     pub fn pulse_attach(dpp: Dispatch, flags: c_int, code: c_int, func: PulseHandler, handle: *mut c_void) -> c_int;
     pub fn message_connect(dpp: Dispatch, flags: c_int) -> c_int;
     pub fn timer_create(clock: c_int, evp: *mut SigEvent, timerid: *mut c_int) -> c_int;

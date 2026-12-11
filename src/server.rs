@@ -6,7 +6,8 @@
 //! - [`Server::attach`] serves a plain file: `poll` and `select` always find
 //!   it readable. [`Server::attach_live`] serves one whose content changes:
 //!   it returns a [`Path`], and a client waiting in `poll` or `select` wakes
-//!   when [`Path::changed`] is called and it has not read since.
+//!   when [`Path::changed`] is called and it has not read since. Any thread
+//!   may hold the `Path`.
 //! - [`Server::every`] runs a closure at a fixed rate from a QNX timer, on the
 //!   server's one thread, with each tick's lateness against the schedule.
 //! - [`Server::on_wake`] runs a closure on the server's thread whenever
@@ -55,19 +56,52 @@ struct Node<R> {
 /// The largest write a resource is given; a larger one is refused with EFBIG.
 pub const WRITE_MAX: usize = 4096;
 
-/// A path served by [`Server::attach_live`].
+/// A path served by [`Server::attach_live`]. Any thread may hold one and say
+/// the content changed.
 pub struct Path {
     core: *mut NodeCore,
 }
 
+// SAFETY: the node a Path points to is never freed once attached, and
+// `changed` touches it only under the path's attribute lock, which the C
+// library holds around every request to the path and `io_close_ocb` takes.
+unsafe impl Send for Path {}
+unsafe impl Sync for Path {}
+
 impl Path {
     /// The content has changed: clients waiting in `poll` or `select` wake,
     /// and each open reads as unread until it reads again.
+    ///
+    /// This takes the path's lock, so from a thread other than the server's
+    /// it may wait for the request in progress on this path to finish. Never
+    /// call it holding a lock that this path's resource takes in a request:
+    /// the two would wait for each other.
     pub fn changed(&self) {
+        let _lock = AttrLock::new(self.core);
         unsafe {
             (*self.core).generation += 1;
             sys::iofunc_notify_trigger((&raw mut (*self.core).notify).cast(), 1, sys::IOFUNC_NOTIFY_INPUT);
         }
+    }
+}
+
+/// Holds a path's attribute lock until dropped.
+struct AttrLock(*mut sys::IofuncAttr);
+
+impl AttrLock {
+    fn new(core: *mut NodeCore) -> AttrLock {
+        // `attr` is the core's first field
+        let attr = core.cast::<sys::IofuncAttr>();
+        // fails only on a lock that is not initialized, and every path's is
+        let rc = unsafe { sys::iofunc_attr_lock(attr) };
+        debug_assert_eq!(rc, sys::EOK);
+        AttrLock(attr)
+    }
+}
+
+impl Drop for AttrLock {
+    fn drop(&mut self) {
+        unsafe { sys::iofunc_attr_unlock(self.0) };
     }
 }
 
@@ -158,6 +192,9 @@ impl Server {
         unsafe {
             sys::put::<u32>(rattr.cast(), sys::RESMGR_ATTR_NPARTS_MAX, 1);
             sys::put::<usize>(rattr.cast(), sys::RESMGR_ATTR_MSG_MAX_SIZE, 2048);
+            // keeps the library's lock_ocb and unlock_ocb, which lock the path
+            // around each request: Path is Sync because of them, so they must
+            // stay even though one thread answers every request
             sys::iofunc_func_init(sys::RESMGR_CONNECT_NFUNCS, connect, sys::RESMGR_IO_NFUNCS, io);
             let read: sys::IoHandler = io_read::<R>;
             let write: sys::IoHandler = io_write::<R>;
@@ -426,11 +463,16 @@ unsafe extern "C" fn io_notify(ctp: sys::Ctp, msg: *mut c_void, ocb: *mut c_void
 unsafe extern "C" fn io_close_ocb(ctp: sys::Ctp, reserved: *mut c_void, ocb: *mut c_void) -> c_int {
     unsafe {
         let core = core_of(ocb);
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            (*core).seen.remove(&ocb.addr());
-            (*core).snapshots.close(ocb.addr());
-        }));
-        sys::iofunc_notify_remove(ctp, (&raw mut (*core).notify).cast());
+        {
+            // the docs do not say whether the library holds the lock here; it
+            // counts, so taking it again is safe either way
+            let _lock = AttrLock::new(core);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                (*core).seen.remove(&ocb.addr());
+                (*core).snapshots.close(ocb.addr());
+            }));
+            sys::iofunc_notify_remove(ctp, (&raw mut (*core).notify).cast());
+        }
         sys::iofunc_close_ocb_default(ctp, reserved, ocb)
     }
 }

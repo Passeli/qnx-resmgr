@@ -1,7 +1,8 @@
 #!/bin/sh
 # Runs on the QNX target as root: serves the simulated demonstration sensor
 # sampled by a timer at 100 Hz, waits for 50 new readings with ./watch (poll),
-# reads the sampler's deadline record and stops the server; then serves it under
+# reads the sampler's deadline record and stops the server; has ./ticker's own
+# thread change a path while ./watch polls it; then serves the sensor under
 # /dev/sensors/ and lists that as a directory. Exit 0 only when
 # every check passed.
 cd "$(dirname "$0")" || exit 2
@@ -31,6 +32,18 @@ field() { echo "$stats" | tr ' ' '\n' | grep -A1 -x "$1" | tail -1; }
 slay -f sensor > /dev/null 2>&1
 sleep 0.3
 if [ -e /dev/sensor0 ] || [ -e /dev/sensor0-stats ]; then echo "FAIL: a path is still there after the server stopped"; fail=1; else echo "ok: both paths go with the server"; fi
+cat sampled.err
+
+# a plain thread of the driver's own says the content changed, with no pulse:
+# each of 50 polls must still wake for a new tick
+./ticker /dev/ticker > sampled.err 2>&1 &
+n=0; while [ ! -e /dev/ticker ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done
+./watch --count 50 /dev/ticker > watch.out 2>&1
+rc=$?
+tail -1 watch.out
+if [ $rc = 0 ]; then echo "ok: poll woke for 50 ticks changed from another thread"; else echo "FAIL: watch on /dev/ticker exited $rc"; sed -n 1,5p watch.out; fail=1; fi
+slay -f ticker > /dev/null 2>&1
+sleep 0.3
 cat sampled.err
 
 # one server's paths under a common prefix list as a directory, with no

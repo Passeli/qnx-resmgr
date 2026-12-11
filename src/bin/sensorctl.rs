@@ -8,6 +8,13 @@
 //!                                 `samples <n> lost <n> sequence <a>..<b> part_hz <r>
 //!                                 wall_hz <r> accel_g <min>..<max>`
 //! sensorctl <path> offset <mc>    sets the calibration offset
+//! sensorctl <path> time <s> <pause_ms> [imu|batch]
+//!                                 times requests for s seconds, pausing
+//!                                 pause_ms after each (0: back to back):
+//!                                 DCMD_IMU_SAMPLE, or DCMD_IMU_BATCH for the
+//!                                 oldest samples kept, the largest reply.
+//!                                 Prints `requests <n> us_median <n> us_p99 <n>
+//!                                 us_max <n> over_1ms <n>`
 //!
 //! Exits 1 with the errno's text when the driver refuses a command.
 
@@ -18,7 +25,7 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: sensorctl <path> (reading | imu | stats | offset <millicelsius> | samples <n>)");
+        eprintln!("usage: sensorctl <path> (reading | imu | stats | offset <millicelsius> | samples <n> | time <s> <pause_ms> [imu|batch])");
         exit(2);
     };
     let (Some(path), Some(what)) = (args.first(), args.get(1)) else { usage() };
@@ -45,6 +52,18 @@ fn main() {
             Ok(n) => samples(&client, n),
             Err(_) => usage(),
         },
+        ("time", Some(secs)) => {
+            let pause = args.get(3).map(|p| p.parse::<u64>());
+            let batch = match args.get(4).map(String::as_str) {
+                None | Some("imu") => false,
+                Some("batch") => true,
+                Some(_) => usage(),
+            };
+            match (secs.parse::<u64>(), pause) {
+                (Ok(secs), Some(Ok(pause))) => time(&client, secs, pause, batch),
+                _ => usage(),
+            }
+        }
         ("offset", Some(mc)) => match mc.parse() {
             Ok(mc) => client.set_offset(mc),
             Err(_) => usage(),
@@ -55,6 +74,32 @@ fn main() {
         eprintln!("sensorctl: {path} {what}: {e}");
         exit(1);
     }
+}
+
+/// Times one kind of request, sent for `secs` seconds with `pause_ms`
+/// between them, and prints how long the driver took to answer.
+#[cfg(target_os = "qnx")]
+fn time(client: &qnx_resmgr::client::SensorClient, secs: u64, pause_ms: u64, batch: bool) -> std::io::Result<()> {
+    use std::time::{Duration, Instant};
+    let mut us: Vec<u64> = Vec::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(secs) {
+        let t = Instant::now();
+        if batch {
+            client.imu_batch(0)?;
+        } else {
+            client.imu()?;
+        }
+        us.push(t.elapsed().as_micros() as u64);
+        if pause_ms > 0 {
+            std::thread::sleep(Duration::from_millis(pause_ms));
+        }
+    }
+    us.sort_unstable();
+    let at = |q: f64| us.get(((us.len().saturating_sub(1)) as f64 * q) as usize).copied().unwrap_or(0);
+    let over = us.iter().filter(|&&v| v > 1000).count();
+    println!("requests {} us_median {} us_p99 {} us_max {} over_1ms {over}", us.len(), at(0.5), at(0.99), at(1.0));
+    Ok(())
 }
 
 /// Takes the next `want` samples after the latest, in batches, and checks
