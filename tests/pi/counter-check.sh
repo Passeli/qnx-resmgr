@@ -13,7 +13,8 @@ a=$(cat /dev/counter); b=$(cat /dev/counter)
 [ "$a $b" = "1 2" ] && ok "two reads count 1, 2" || bad "two reads gave '$a $b'"
 echo 100 > /dev/counter && c=$(cat /dev/counter)
 [ "$c" = 101 ] && ok "after writing 100 the next read is 101" || bad "after writing 100: '$c'"
-r=$(echo x 2>&1 > /dev/counter); rc=$?
+# through cat: the shell's own echo may fail with no message (ksh, QNX's /bin/sh)
+r=$(echo x | cat 2>&1 > /dev/counter); rc=$?
 [ $rc != 0 ] && echo "$r" | grep -q "Invalid argument" && ok "a write of 'x' is refused: $r" || bad "writing x: exit $rc, '$r'"
 slay -f counter > /dev/null 2>&1
 n=0; while [ -e /dev/counter ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done

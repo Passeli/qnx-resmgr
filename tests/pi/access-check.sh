@@ -15,8 +15,8 @@ serve() {
     ./sensor --sim "$@" /dev/sensor0 2> access.err &
     n=0; while [ ! -e /dev/sensor0 ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done
 }
-stop() { slay -f sensor > /dev/null 2>&1; n=0; while [ -e /dev/sensor0 ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done; }
-stop
+unserve() { slay -f sensor > /dev/null 2>&1; n=0; while [ -e /dev/sensor0 ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done; }
+unserve
 
 # the default: root's to write, everyone's to read
 serve
@@ -26,7 +26,7 @@ echo "$r" | grep -q '^temperature_mC ' && ok "qnxuser reads: $r" || bad "qnxuser
 r=$(as qnxuser "echo 'offset_mC -100000' > /dev/sensor0")
 [ $? != 0 ] && echo "$r" | grep -q "sensor0: Permission denied" && ok "qnxuser's write is refused: $r" || bad "qnxuser's write: '$r'"
 cat /dev/sensor0 | grep -q '^temperature_mC [0-9]' && ok "the offset did not change" || bad "the refused write changed the reading: $(cat /dev/sensor0)"
-stop
+unserve
 
 # group 2001 may write, others only read
 serve --access 664:0:2001
@@ -39,7 +39,7 @@ r=$(as user1 "echo 'offset_mC 0' > /dev/sensor0")
 [ $? != 0 ] && echo "$r" | grep -q "sensor0: Permission denied" && ok "user1, outside the group, is refused: $r" || bad "user1's write: '$r'"
 r=$(as user1 cat /dev/sensor0)
 echo "$r" | grep -q '^temperature_mC -' && ok "the offset stayed" || bad "after user1's write: '$r'"
-stop
+unserve
 
 # owned by qnxuser, nobody else
 serve --access 600:1000:1000
@@ -47,7 +47,7 @@ r=$(as qnxuser cat /dev/sensor0)
 echo "$r" | grep -q '^temperature_mC ' && ok "600 owned by qnxuser: qnxuser reads" || bad "qnxuser read '$r'"
 r=$(as user1 cat /dev/sensor0)
 [ $? != 0 ] && echo "$r" | grep -q "sensor0: Permission denied" && ok "user1 cannot even read: $r" || bad "user1 read '$r'"
-stop
+unserve
 
 # a mode that is not permission bits is refused before serving
 ./sensor --sim --access 4755 /dev/sensor0 > /dev/null 2>&1
