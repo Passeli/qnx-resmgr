@@ -2,6 +2,8 @@
 
 Resource managers for QNX 8.0 in safe Rust, an SPI layer for the device drivers behind them, and a driver for a real sensor: a 6-axis IMU on SPI.
 
+Built for **QNX Global Hackathon 2026** (_Low-level Software_).
+
 - [Overview](#overview)
 - [Sampling](#sampling)
 - [Architecture](#architecture)

@@ -2,6 +2,8 @@
 
 The owner edits this before submitting: names, links and the video are theirs to add. Every number below comes from a run on the Raspberry Pi 5 named in the README.
 
+**Category:** Low-level Software.
+
 ## Inspiration
 
 On QNX a device driver is an ordinary process: it registers a path such as `/dev/sensor0` and answers the open, read, write and devctl messages that clients' file calls send it. That design is what makes QNX systems survive a faulty driver. The C library for it, `iofunc` and `resmgr`, works through function tables, opaque structures and hand-kept offsets: exactly the code where one wrong offset corrupts memory. QNX 8.0 now ships a Rust toolchain. We wanted a driver writer to get the QNX model without writing any unsafe code.
