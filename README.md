@@ -140,6 +140,8 @@ With no processes starting, 8 MHz read 145,570 bursts of up to 12 bytes with 1 w
 
 The QNX Software Development Platform 8.0 ships the Rust toolchain (Ferrocene), with targets `aarch64-unknown-qnx` and `x86_64-pc-qnx`.
 
+Everything here was built on a Linux host with QNX SDP 8.0 and its Ferrocene toolchain (Ferrocene 26.08.0, rustc 1.97.1), and run on a Raspberry Pi 5 with QNX 8.0.0, not QEMU: the IMU needs the board's SPI bus. The `--sim` modes run anywhere.
+
 ```sh
 . ~/qnx800/qnxsdp-env.sh
 cargo test --target x86_64-unknown-linux-gnu      # unit tests, on the host

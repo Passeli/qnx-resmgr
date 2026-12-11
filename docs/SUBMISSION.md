@@ -6,6 +6,8 @@ The owner edits this before submitting: names, links and the video are theirs to
 
 On QNX a device driver is an ordinary process: it registers a path such as `/dev/sensor0` and answers the open, read, write and devctl messages that clients' file calls send it. That design is what makes QNX systems survive a faulty driver. The C library for it, `iofunc` and `resmgr`, works through function tables, opaque structures and hand-kept offsets: exactly the code where one wrong offset corrupts memory. QNX 8.0 now ships a Rust toolchain. We wanted a driver writer to get the QNX model without writing any unsafe code.
 
+Robots, medical devices and vehicles read sensors through drivers like this one. On QNX each driver is its own process, so one that crashes is restarted while the rest of the system keeps running. The hard part is the C code that glues a driver to the operating system, where one wrong offset corrupts memory. Rust removes that class of bug, but a team moving to it still needs the QNX model: paths, messages, priorities, deadlines. This crate gives them both, and shows it on the kind of part these systems use, an IMU sampled at 2 kHz with every sample timed and accounted for. QNX is the right base because the guarantees a sensor driver needs are its own: a sampler thread at a priority above its clients, timers that report every missed deadline, and a driver that comes back after a crash in about 120 ms, while its clients reconnect.
+
 ## What it does
 
 `qnx-resmgr` is a Rust crate for writing QNX 8.0 resource managers in safe Rust, with an SPI layer for the sensors behind them. Its showcase is a real sensor: a 6-axis IMU (TDK ICM-42688) on the Raspberry Pi 5's SPI bus, served as `/dev/imu0`. A driver is a type implementing one trait:
@@ -39,6 +41,17 @@ Each of the following was checked on the Pi:
 - **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the SPI simulation, the IMU driver against a simulated IMU) run 55 tests on a Linux machine.
 - **Target checks.** Eleven shell checks run on the Pi as root, three of them on the real IMU.
 - **Toolchain.** QNX SDP 8.0 with the Ferrocene Rust toolchain, target `aarch64-unknown-qnx`.
+
+### Where it uses QNX
+
+- **Resource manager:** `src/server.rs`. `Server::attach` registers a path with `resmgr_attach` and fills an `iofunc_attr_t` with the path's mode, owner and group. Read, write, devctl and notify go through the crate's handlers; `Path::changed` calls `iofunc_notify_trigger`, which is what wakes `poll` and `select`.
+- **Timers and pulses:** `Server::every` arms a `timer_create` timer whose event is a pulse attached with `pulse_attach`, so ticks arrive on the server's own channel. `Server::on_wake` and `Waker::wake` (`MsgSendPulse`) let the IMU's sampler thread wake waiting clients. `set_thread_priority` gives that thread priority 20.
+- **The C declarations:** `src/sys.rs`, written by hand. `src/bin/layout.rs` prints every size, offset and constant Rust assumes; `tests/layout/probe.c`, compiled with `qcc` against the QNX headers, prints the same; `tests/pi/layout-check.sh` compares them on the target.
+- **devctl interface:** `src/proto.rs` for Rust and `include/sensor_devctl.h` for C. `tests/c/c_client.c` is a C client of the Rust driver.
+- **io-spi:** `QnxSpi` in `src/spi.rs` sends `DCMD_SPI_SET_CONFIG` and `DCMD_SPI_DATA_XCHNG` to `/dev/io-spi/spi0/dev0`. The IMU driver is `src/icm42688.rs` and `src/bin/imu.rs`.
+- **QNX's own SPI driver:** `patches/spi-dwc-cs.patch` changes `spi-dwc` from the Pi 5 BSP (`src/hardware/spi/dwc`).
+- **Crash recovery:** `src/bin/supervise.rs` restarts a driver that dies.
+- **On the target:** the eleven `tests/pi/*-check.sh` scripts, and `demo/demo.sh`, which runs the features one scene at a time.
 
 ## Challenges we ran into
 
