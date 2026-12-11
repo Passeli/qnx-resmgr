@@ -53,8 +53,8 @@ Each of the following was checked on the Pi:
 - **The C declarations:** `src/sys.rs`, written by hand. `src/bin/layout.rs` prints every size, offset and constant Rust assumes; `tests/layout/probe.c`, compiled with `qcc` against the QNX headers, prints the same; `tests/pi/layout-check.sh` compares them on the target.
 - **Shared memory:** `attach_mapped` in `src/server.rs` creates a `shm_open(SHM_ANON)` object and answers `_IO_MMAP` with `iofunc_mmap_ext` and the extended reply's `_IO_MMAP_REPLY_FLAGS_SERVER_SHMEM_OBJECT`, so the memory manager maps the driver's own object for the client. `src/mapped.rs` is the page's format and sequence lock.
 - **devctl interface:** `src/proto.rs` for Rust and `include/sensor_devctl.h` for C. `tests/c/c_client.c` is a C client of the Rust driver.
-- **io-spi:** `QnxSpi` in `src/spi.rs` sends `DCMD_SPI_SET_CONFIG` and `DCMD_SPI_DATA_XCHNG` to `/dev/io-spi/spi0/dev0`. The IMU driver is `src/icm42688.rs` and `src/bin/imu.rs`.
-- **QNX's own SPI driver:** `patches/spi-dwc-cs.patch` changes `spi-dwc` from the Pi 5 BSP (`src/hardware/spi/dwc`).
+- **io-spi:** `QnxSpi` in `src/spi.rs` sends `DCMD_SPI_SET_CONFIG` and `DCMD_SPI_DATA_XCHNG` to `/dev/io-spi/spi0/dev0`, the client interface the SPI DDK documents for a device on the bus. The IMU driver is `src/icm42688.rs` and `src/bin/imu.rs`. No DDK covers sensors, so the IMU is served as a path through `iofunc` and `resmgr`.
+- **QNX's own SPI driver, a DDK driver:** `patches/spi-dwc-cs.patch` changes `spi-dwc` from the Pi 5 BSP (`src/hardware/spi/dwc`). `spi-dwc` is an SPI DDK controller driver: its `spi_init` fills in the `bus->funcs` entry points, and it links against the SDP's `libio-spi.a`. The patch changes `dw_xfer`, its `xfer` entry point. The patched driver was rebuilt from the BSP with the SDP and tested on the Pi.
 - **Crash recovery:** `src/bin/supervise.rs` restarts a driver that dies.
 - **On the target:** the thirteen `tests/pi/*-check.sh` scripts, and `demo/demo.sh`, which runs the features one scene at a time.
 
