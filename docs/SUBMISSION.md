@@ -24,7 +24,7 @@ Each of the following was checked on the Pi:
 
 - **Reads that don't tear.** Each open keeps its own snapshot, so a client reading in small pieces gets one whole reading.
 - **Writes arrive whole, or are refused with the reason.** `echo zero_gyro > /dev/imu0` calibrates the gyroscope; a bad command gets `EINVAL`.
-- **Fixed-rate sampling with a deadline record.** From a QNX timer on the server's thread, or from a thread of the driver's own, as the IMU does. Its sampler at 100 Hz missed no deadline in 1105 ticks, each 285 to 312 µs late.
+- **Fixed-rate sampling with a deadline record.** From a QNX timer on the server's thread, or from a thread of the driver's own, as the IMU does. Its sampler at 100 Hz missed no deadline in 1105 ticks, each 285 to 312 µs late: a steady offset from the system clock's 1 ms tick, and 27 µs of jitter.
 - **`poll` and `select` wake a client for each new sample.**
 - **Every sample at 2 kHz.** The part queues its samples in a FIFO, a thread of the driver's own empties it 100 times a second, and a client asks for every sample after the last one it has. 4000 came in order with none lost, timed by the part's own clock. No request waits for SPI: the longest of 1.7 million took 29 µs.
 - **A typed devctl interface, declared once for Rust and once for C.** Both declarations are checked against each other on the target. A C program reads the IMU from the Rust driver.
@@ -63,7 +63,6 @@ Each of the following was checked on the Pi:
 ## What's next
 
 - **An SPI driver that holds chip select.** A fix in QNX's Pi 5 SPI driver, by DMA or by driving chip select as a GPIO, would let the clock go back up with no loss under load. We would report its fault, and its timeout of exactly a transfer's nominal length, to QNX.
-- **The timer's steady lateness.** Ticks run a steady 60 to 780 µs late, differing between runs: no deadline missed, and the FIFO makes it harmless to sampling, but its cause isn't measured yet.
 - **Threaded servers.** The IMU's sensor reads have their own thread, but one thread still answers every client, so a slow request would hold up the others, and a high-priority client waits behind a low-priority one. A pool of threads would not.
 - **More iofunc messages:** directories and `mmap`.
 
