@@ -18,7 +18,9 @@
 //!   empties the FIFO up to 100 times a second (n times, if fewer). A read
 //!   gives the latest sample, a client in `poll` or `select` wakes when new
 //!   ones arrive, `DCMD_IMU_BATCH` gives every sample with its number and
-//!   time, and `<path>-stats` gives the timer's deadline record. Without
+//!   time, and `<path>-stats` gives the timer's deadline record. A client may
+//!   also map the path read-only (`imu_shared_t` in C) and copy the latest
+//!   sample from memory, updated each time the timer empties the FIFO. Without
 //!   `--rate-hz`, each read takes a fresh sample.
 //! - `--sampler-priority <n>`: the priority of the thread that empties the
 //!   FIFO, 1 to 254; 20 by default, above the clients' usual 10, so busy
@@ -151,6 +153,7 @@ mod serve {
     use qnx_resmgr::access::Access;
     use qnx_resmgr::content::Resource;
     use qnx_resmgr::history::History;
+    use qnx_resmgr::mapped::Writer;
     use qnx_resmgr::icm42688::{self, BiasAverage, Command, Sample, Timeline};
     use qnx_resmgr::pace::{self, DeadlineStats, Tick};
     use qnx_resmgr::proto::{self, IMU_BATCH_MAX, ImuBatch, ImuRecord, ImuSample};
@@ -248,6 +251,8 @@ mod serve {
         was_full: bool,
         /// The ticks in a row that found the FIFO empty.
         empty: u32,
+        /// The path's mapped page, which gets each tick's latest sample.
+        page: Writer<ImuSample>,
     }
 
     impl Sampler {
@@ -271,6 +276,8 @@ mod serve {
                 s.latest = Some(Ok(raw));
                 s.sequence = number;
             }
+            // the sample DCMD_IMU_SAMPLE gives now, for the mapped page
+            let newest = came.last().map(|&(number, _, raw)| ImuSample::of(&raw.less_bias(s.bias), number));
             // a failed tick keeps the last good sample for the readers; only
             // a driver with none serves the error
             if let Some(e) = errors.last()
@@ -279,6 +286,9 @@ mod serve {
                 s.latest = Some(Err(e.to_string()));
             }
             drop(s);
+            if let Some(newest) = newest {
+                self.page.store(&newest);
+            }
             for e in errors {
                 self.read_errors += 1;
                 eprintln!("imu: tick {}: {e} ({} failed reads so far)", tick.index, self.read_errors);
@@ -442,7 +452,7 @@ mod serve {
             match a.rate {
                 None => server.attach_with(path, ImuPath(Arc::clone(&driver)), access)?,
                 Some(rate) => {
-                    let live = server.attach_live_with(path, ImuPath(Arc::clone(&driver)), access)?;
+                    let (live, page) = server.attach_mapped_with(path, ImuPath(Arc::clone(&driver)), access)?;
                     server.attach(&format!("{path}-stats"), StatsPath(Arc::clone(&driver)))?;
                     // the sampler wakes the clients through the server's thread
                     let waker = server.on_wake(move || live.changed())?;
@@ -455,6 +465,7 @@ mod serve {
                         fills: 0,
                         was_full: false,
                         empty: 0,
+                        page,
                     };
                     let priority = a.sampler_priority;
                     std::thread::Builder::new().name("sampler".into()).spawn(move || {

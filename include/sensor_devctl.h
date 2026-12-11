@@ -10,6 +10,7 @@
 #define SENSOR_DEVCTL_H
 
 #include <devctl.h>
+#include <errno.h>
 #include <stdint.h>
 
 typedef struct {
@@ -56,6 +57,51 @@ typedef struct {
     uint32_t     lost;
     imu_record_t records[IMU_BATCH_MAX];
 } imu_batch_t;
+
+/* A sampled IMU driver's path can also be mapped, read-only, to read the
+ * latest sample from memory with no message:
+ *
+ *   const imu_shared_t *p = mmap(NULL, sizeof *p, PROT_READ, MAP_SHARED, fd, 0);
+ *   check p->magic == IMU_SHARED_MAGIC && p->size == sizeof(imu_sample_t), then
+ *   imu_sample_t s;
+ *   int err = imu_shared_read(p, &s);
+ *
+ * The driver makes seq odd, writes the sample, then makes seq even;
+ * imu_shared_read keeps a copy only if seq was the same even value before
+ * and after it. The page is the driver's own memory: a write mapping is
+ * refused, and the mapping outlives the driver, whose seq then stops. */
+#define IMU_SHARED_MAGIC 0x494d5531u  /* "IMU1" */
+
+typedef struct {
+    uint32_t magic;  /* IMU_SHARED_MAGIC */
+    uint32_t size;   /* sizeof(imu_sample_t) */
+    uint64_t seq;    /* twice the samples stored so far; odd while one is being stored */
+    union {
+        imu_sample_t sample;
+        uint32_t     words[sizeof(imu_sample_t) / 4];
+    } u;
+} imu_shared_t;
+
+/* Copies the latest sample to *out: 0, or EAGAIN if none has been stored yet
+ * or each of 100 tries met a store in progress (a driver stopped mid-store). */
+static inline int imu_shared_read(const imu_shared_t *p, imu_sample_t *out) {
+    for (int t = 0; t < 100; t++) {
+        uint64_t before = __atomic_load_n(&p->seq, __ATOMIC_ACQUIRE);
+        if (before == 0)
+            return EAGAIN;
+        if (before & 1)
+            continue;
+        union { imu_sample_t sample; uint32_t words[sizeof(imu_sample_t) / 4]; } copy;
+        for (unsigned i = 0; i < sizeof copy.words / sizeof copy.words[0]; i++)
+            copy.words[i] = __atomic_load_n(&p->u.words[i], __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&p->seq, __ATOMIC_RELAXED) == before) {
+            *out = copy.sample;
+            return 0;
+        }
+    }
+    return EAGAIN;
+}
 
 #define DCMD_SENSOR_READING     __DIOF(_DCMD_MISC, 0x50, sensor_reading_t)
 #define DCMD_SENSOR_SET_OFFSET  __DIOT(_DCMD_MISC, 0x51, int32_t)

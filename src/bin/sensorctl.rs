@@ -15,17 +15,31 @@
 //!                                 oldest samples kept, the largest reply.
 //!                                 Prints `requests <n> us_median <n> us_p99 <n>
 //!                                 us_max <n> over_1ms <n>`
+//! sensorctl <path> mapped         the IMU's latest sample from its mapped page,
+//!                                 with no message; printed as `imu`
+//! sensorctl <path> mapped-time <s>
+//!                                 reads the mapped page for s seconds, 1000 reads
+//!                                 at a time with a DCMD_IMU_SAMPLE after each,
+//!                                 and checks that a mapped sample and a devctl
+//!                                 one with the same sequence are the same.
+//!                                 Prints `reads <n> none <n> ns_per_read <n>
+//!                                 devctl_us <n> pairs <n> differ <n> sequence <a>..<b>`
+//!                                 (ns_per_read and devctl_us medians)
+//! sensorctl <path> torn <s>       reads examples/mapped's page for s seconds and
+//!                                 checks each copy has every word the same:
+//!                                 `reads <n> torn <n> none <n> first <k> last <k>`
 //!
 //! Exits 1 with the errno's text when the driver refuses a command.
 
 #[cfg(target_os = "qnx")]
 fn main() {
-    use qnx_resmgr::client::SensorClient;
+    use qnx_resmgr::client::{MappedReader, SensorClient};
+    use qnx_resmgr::proto::ImuSample;
     use std::process::exit;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: sensorctl <path> (reading | imu | stats | offset <millicelsius> | samples <n> | time <s> <pause_ms> [imu|batch])");
+        eprintln!("usage: sensorctl <path> (reading | imu | stats | offset <millicelsius> | samples <n> | time <s> <pause_ms> [imu|batch] | mapped | mapped-time <s> | torn <s>)");
         exit(2);
     };
     let (Some(path), Some(what)) = (args.first(), args.get(1)) else { usage() };
@@ -37,11 +51,20 @@ fn main() {
         ("reading", None) => client
             .reading()
             .map(|r| println!("millicelsius {} offset_mc {} sequence {}", r.millicelsius, r.offset_mc, r.sequence)),
-        ("imu", None) => client.imu().map(|s| {
-            let [ax, ay, az] = s.accel_ug;
-            let [gx, gy, gz] = s.gyro_mdps;
-            println!("temp_mc {} accel_ug {ax} {ay} {az} gyro_mdps {gx} {gy} {gz} sequence {}", s.temp_mc, s.sequence)
+        ("imu", None) => client.imu().map(|s| print_sample(&s)),
+        ("mapped", None) => MappedReader::<ImuSample>::open(path).and_then(|r| {
+            let s = r.read().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
+            print_sample(&s);
+            Ok(())
         }),
+        ("mapped-time", Some(secs)) => match secs.parse() {
+            Ok(secs) => mapped_time(&client, path, secs),
+            Err(_) => usage(),
+        },
+        ("torn", Some(secs)) => match secs.parse() {
+            Ok(secs) => torn(path, secs),
+            Err(_) => usage(),
+        },
         ("stats", None) => client.stats().map(|s| {
             println!(
                 "period_us {} ticks {} missed {} late_min_us {} late_max_us {} late_mean_us {}",
@@ -74,6 +97,108 @@ fn main() {
         eprintln!("sensorctl: {path} {what}: {e}");
         exit(1);
     }
+}
+
+#[cfg(target_os = "qnx")]
+fn print_sample(s: &qnx_resmgr::proto::ImuSample) {
+    let [ax, ay, az] = s.accel_ug;
+    let [gx, gy, gz] = s.gyro_mdps;
+    println!("temp_mc {} accel_ug {ax} {ay} {az} gyro_mdps {gx} {gy} {gz} sequence {}", s.temp_mc, s.sequence)
+}
+
+/// The median of `v`, which it sorts.
+#[cfg(target_os = "qnx")]
+fn median(v: &mut [u64]) -> u64 {
+    v.sort_unstable();
+    v.get(v.len() / 2).copied().unwrap_or(0)
+}
+
+/// Times reads of the mapped page against devctl requests, and checks the
+/// two give the same sample for the same sequence.
+#[cfg(target_os = "qnx")]
+fn mapped_time(client: &qnx_resmgr::client::SensorClient, path: &str, secs: u64) -> std::io::Result<()> {
+    use qnx_resmgr::client::MappedReader;
+    use qnx_resmgr::proto::ImuSample;
+    use std::time::{Duration, Instant};
+    let r = MappedReader::<ImuSample>::open(path)?;
+    let (mut reads, mut none, mut pairs, mut differ) = (0u64, 0u64, 0u64, 0u64);
+    let (mut first, mut last) = (None, 0u64);
+    let (mut ns, mut us) = (Vec::new(), Vec::new());
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(secs) {
+        let t = Instant::now();
+        for _ in 0..1000 {
+            match r.read() {
+                Some(s) => {
+                    if s.sequence < last {
+                        return Err(std::io::Error::other(format!("the sequence went back from {last} to {}", s.sequence)));
+                    }
+                    last = s.sequence;
+                    first.get_or_insert(s.sequence);
+                    reads += 1;
+                }
+                None => none += 1,
+            }
+        }
+        ns.push(t.elapsed().as_nanos() as u64 / 1000);
+        let t = Instant::now();
+        let d = client.imu()?;
+        us.push(t.elapsed().as_micros() as u64);
+        if let Some(m) = r.read()
+            && m.sequence == d.sequence
+        {
+            pairs += 1;
+            if m != d {
+                differ += 1;
+                eprintln!("sensorctl: mapped {m:?}, devctl {d:?}");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    println!(
+        "reads {reads} none {none} ns_per_read {} devctl_us {} pairs {pairs} differ {differ} sequence {}..{last}",
+        median(&mut ns),
+        median(&mut us),
+        first.unwrap_or(0)
+    );
+    Ok(())
+}
+
+/// Reads examples/mapped's page, every word of each store the same, and
+/// counts copies that are not.
+#[cfg(target_os = "qnx")]
+fn torn(path: &str, secs: u64) -> std::io::Result<()> {
+    use qnx_resmgr::client::MappedReader;
+    use qnx_resmgr::proto::ImuSample;
+    use std::time::{Duration, Instant};
+    let r = MappedReader::<ImuSample>::open(path)?;
+    let (mut reads, mut bad, mut none, mut first, mut last) = (0u64, 0u64, 0u64, 0u32, 0u32);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(secs) {
+        for _ in 0..1000 {
+            let Some(s) = r.read() else {
+                none += 1;
+                continue;
+            };
+            reads += 1;
+            let k = s.reserved;
+            let whole = s.temp_mc as u32 == k
+                && s.accel_ug.iter().chain(&s.gyro_mdps).all(|&v| v as u32 == k)
+                && s.sequence == (u64::from(k) << 32 | u64::from(k));
+            if !whole || k < last {
+                bad += 1;
+            }
+            if first == 0 {
+                first = k;
+            }
+            last = k;
+        }
+    }
+    println!("reads {reads} torn {bad} none {none} first {first} last {last}");
+    if bad > 0 || reads == 0 {
+        return Err(std::io::Error::other("torn or no reads"));
+    }
+    Ok(())
 }
 
 /// Times one kind of request, sent for `secs` seconds with `pause_ms`

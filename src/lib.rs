@@ -7,6 +7,8 @@
 //! - [`server`]: the resource manager itself (QNX only). A path is served by
 //!   implementing [`content::Resource`]; no unsafe code is needed. Live paths
 //!   wake clients waiting in `poll`, and a timer runs fixed-rate ticks.
+//! - [`mapped`]: a record one writer stores in shared memory and readers
+//!   copy whole, the format of a mapped path's page (any host).
 //! - [`pace`]: a fixed-rate tick's deadline accounting (any host).
 //! - [`proto`]: the sensor's devctl commands and structures (any host), also
 //!   declared for C in `include/sensor_devctl.h`; [`client`] calls them (QNX).
@@ -26,6 +28,7 @@ pub mod history;
 pub mod icm42688;
 #[cfg(target_os = "qnx")]
 pub mod client;
+pub mod mapped;
 pub mod pace;
 pub mod proto;
 pub mod sensor;

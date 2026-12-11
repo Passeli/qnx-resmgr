@@ -30,6 +30,7 @@ Each of the following was checked on the Pi:
 - **`poll` and `select` wake a client for each new sample.**
 - **Every sample at 2 kHz.** The part queues its samples in a FIFO, a thread of the driver's own empties it 100 times a second, and a client asks for every sample after the last one it has. 4000 came in order with none lost, timed by the part's own clock. No request waits for SPI: the longest of 1.7 million took 29 µs.
 - **High-priority clients go first.** QNX receives requests in priority order and raises the server's thread to the priority of the most urgent client waiting on it. With every core busy at priority 10 and two clients at 10 asking back to back, a client at 30 was answered within 29 µs in 2501 requests; at 10 the same client waited up to 11 ms.
+- **The latest sample from shared memory, with no message.** A client maps `/dev/imu0` read-only and copies the latest sample from the driver's own page: 13 ns a read, where a devctl request takes 8 µs. A sequence lock keeps each copy whole. Readers in other processes made 19 million copies from C and 243 million from Rust of a page stored over and over, with none torn; with the recheck taken out, 1.28 million of 20.8 million were torn. Mappings to write are refused.
 - **A typed devctl interface, declared once for Rust and once for C.** Both declarations are checked against each other on the target. A C program reads the IMU from the Rust driver.
 - **Crash recovery.** We killed the IMU driver with `SIGKILL` mid-run: `supervise` restarted it, and the client reconnected after a 115 to 120 ms gap. A panic inside one request fails that request only, with `EIO`, and the driver keeps serving.
 - **Permissions like a file's.** A path is served with a mode, owner and group; on the Pi a user outside the writers' group gets `Permission denied`.
@@ -37,10 +38,10 @@ Each of the following was checked on the Pi:
 
 ## How we built it
 
-- **The C interface by hand.** The declarations are written by hand in `src/sys.rs` instead of generated. The program `layout` prints every size, offset and constant the Rust side assumes. A small C program, compiled with `qcc` against the real QNX headers, prints the same names. A check on the target fails on any difference; all 99 match.
-- **No unsafe code in a driver.** The drivers have none; the unsafe code sits where the library calls C: the resource manager, the C declarations, and the SPI and client devctl calls.
-- **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the SPI simulation, the IMU driver against a simulated IMU) run 55 tests on a Linux machine.
-- **Target checks.** Twelve shell checks run on the Pi as root, four of them on the real IMU.
+- **The C interface by hand.** The declarations are written by hand in `src/sys.rs` instead of generated. The program `layout` prints every size, offset and constant the Rust side assumes. A small C program, compiled with `qcc` against the real QNX headers, prints the same names. A check on the target fails on any difference; all 128 match.
+- **No unsafe code in a driver.** The drivers have none; the unsafe code sits where the library calls C: the resource manager, the C declarations, and the SPI and client devctl calls, and in the shared page's memory access.
+- **Unit tests on Linux.** The crate's platform-independent parts (snapshots, the deadline record, the devctl encoding, the shared page's sequence lock, the SPI simulation, the IMU driver against a simulated IMU) run 59 tests on a Linux machine.
+- **Target checks.** Thirteen shell checks run on the Pi as root, five of them on the real IMU.
 - **Toolchain.** QNX SDP 8.0 with the Ferrocene Rust toolchain, target `aarch64-unknown-qnx`.
 
 ### Where it uses QNX
@@ -48,11 +49,12 @@ Each of the following was checked on the Pi:
 - **Resource manager:** `src/server.rs`. `Server::attach` registers a path with `resmgr_attach` and fills an `iofunc_attr_t` with the path's mode, owner and group. Read, write, devctl and notify go through the crate's handlers; `Path::changed` calls `iofunc_notify_trigger`, which is what wakes `poll` and `select`.
 - **Timers and pulses:** `Server::every` arms a `timer_create` timer whose event is a pulse attached with `pulse_attach`, so ticks arrive on the server's own channel. `Server::on_wake` and `Waker::wake` (`MsgSendPulse`) let the IMU's sampler thread wake waiting clients. `set_thread_priority` gives that thread priority 20.
 - **The C declarations:** `src/sys.rs`, written by hand. `src/bin/layout.rs` prints every size, offset and constant Rust assumes; `tests/layout/probe.c`, compiled with `qcc` against the QNX headers, prints the same; `tests/pi/layout-check.sh` compares them on the target.
+- **Shared memory:** `attach_mapped` in `src/server.rs` creates a `shm_open(SHM_ANON)` object and answers `_IO_MMAP` with `iofunc_mmap_ext` and the extended reply's `_IO_MMAP_REPLY_FLAGS_SERVER_SHMEM_OBJECT`, so the memory manager maps the driver's own object for the client. `src/mapped.rs` is the page's format and sequence lock.
 - **devctl interface:** `src/proto.rs` for Rust and `include/sensor_devctl.h` for C. `tests/c/c_client.c` is a C client of the Rust driver.
 - **io-spi:** `QnxSpi` in `src/spi.rs` sends `DCMD_SPI_SET_CONFIG` and `DCMD_SPI_DATA_XCHNG` to `/dev/io-spi/spi0/dev0`. The IMU driver is `src/icm42688.rs` and `src/bin/imu.rs`.
 - **QNX's own SPI driver:** `patches/spi-dwc-cs.patch` changes `spi-dwc` from the Pi 5 BSP (`src/hardware/spi/dwc`).
 - **Crash recovery:** `src/bin/supervise.rs` restarts a driver that dies.
-- **On the target:** the twelve `tests/pi/*-check.sh` scripts, and `demo/demo.sh`, which runs the features one scene at a time.
+- **On the target:** the thirteen `tests/pi/*-check.sh` scripts, and `demo/demo.sh`, which runs the features one scene at a time.
 
 ## Challenges we ran into
 
@@ -65,7 +67,7 @@ Each of the following was checked on the Pi:
 
 ## Accomplishments that we're proud of
 
-- **Measured on the target.** Every feature is checked by a script on the Pi, not only in unit tests, and every number in the README comes from a run there. The load, latency and priority figures come from runs made for them, outside the twelve checks.
+- **Measured on the target.** Every feature is checked by a script on the Pi, not only in unit tests, and every number in the README comes from a run there. The load, latency and priority figures come from runs made for them, outside the thirteen checks.
 - **Drivers in plain Rust.** A driver in this crate is ordinary safe Rust, and still a native QNX resource manager that any C program can use.
 
 ## What we learned
@@ -78,7 +80,6 @@ Each of the following was checked on the Pi:
 
 - **SPI at 8 MHz under load.** A small change to QNX's Pi 5 SPI driver, deselecting the part while the FIFO is filled, removed every bad read of up to 48 bytes in a test build ([`patches/spi-dwc-cs.patch`](../patches/spi-dwc-cs.patch)); we would report it to QNX. A transfer longer than the 64-byte FIFO is still refilled from a thread, so the IMU would also have to read at most three FIFO entries a transfer, which is untested.
 - **Threaded servers.** One thread answers every client. A high-priority client waits only for the rest of the request in progress, which QNX finishes at that client's priority, but a slow request would still hold up every client. A pool of threads would let requests to different paths run at once. The C library already serializes requests to one path, so that path's requests would still wait for each other.
-- **More iofunc messages:** `mmap`, so a client can read the latest sample from shared memory with no message at all.
 
 ## Built with
 

@@ -8,6 +8,9 @@
 //!   it returns a [`Path`], and a client waiting in `poll` or `select` wakes
 //!   when [`Path::changed`] is called and it has not read since. Any thread
 //!   may hold the `Path`.
+//! - [`Server::attach_mapped`] serves a live path that clients may also map,
+//!   read-only, to copy a record from memory with no message: the returned
+//!   [`Writer`] stores it, and a reader never gets half of one store.
 //! - [`Server::every`] runs a closure at a fixed rate from a QNX timer, on the
 //!   server's one thread, with each tick's lateness against the schedule.
 //! - [`Server::on_wake`] runs a closure on the server's thread whenever
@@ -20,6 +23,7 @@
 
 use crate::access::Access;
 use crate::content::{Resource, Snapshots};
+use crate::mapped::{self, Record, Writer};
 use crate::pace::{Pace, Tick};
 use crate::sys;
 use std::collections::HashMap;
@@ -27,7 +31,7 @@ use std::convert::Infallible;
 use std::ffi::{CString, c_int, c_long, c_uint, c_void};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr::null_mut;
+use std::ptr::{NonNull, null, null_mut};
 use std::time::{Duration, Instant};
 
 /// The part of a path that is the same for every resource type. `attr` comes
@@ -45,6 +49,9 @@ struct NodeCore {
     /// The generation each open last read.
     seen: HashMap<usize, u64>,
     snapshots: Snapshots,
+    /// The shared-memory object a client's `mmap` maps, for a path from
+    /// [`Server::attach_mapped`]; -1 for any other.
+    page_fd: c_int,
 }
 
 #[repr(C)]
@@ -150,29 +157,62 @@ impl Server {
     /// alone if the resource takes writes; [`Server::attach_with`] sets that.
     pub fn attach<R: Resource + 'static>(&mut self, path: &str, resource: R) -> io::Result<()> {
         let access = Access::default_for(resource.writable());
-        self.attach_node(path, resource, false, access).map(drop)
+        self.attach_node(path, resource, false, access, -1).map(drop)
     }
 
     /// As [`Server::attach`], with the mode, owner and group given. Every open
     /// is checked against them, as a file's would be. A mode that grants
     /// writing to a resource that takes no writes is refused.
     pub fn attach_with<R: Resource + 'static>(&mut self, path: &str, resource: R, access: Access) -> io::Result<()> {
-        self.attach_node(path, resource, false, access).map(drop)
+        self.attach_node(path, resource, false, access, -1).map(drop)
     }
 
     /// Serves `resource` at `path` as a file whose content changes; the
     /// returned [`Path`] says when it has.
     pub fn attach_live<R: Resource + 'static>(&mut self, path: &str, resource: R) -> io::Result<Path> {
         let access = Access::default_for(resource.writable());
-        self.attach_node(path, resource, true, access)
+        self.attach_node(path, resource, true, access, -1)
     }
 
     /// As [`Server::attach_live`], with the mode, owner and group given.
     pub fn attach_live_with<R: Resource + 'static>(&mut self, path: &str, resource: R, access: Access) -> io::Result<Path> {
-        self.attach_node(path, resource, true, access)
+        self.attach_node(path, resource, true, access, -1)
     }
 
-    fn attach_node<R: Resource + 'static>(&mut self, path: &str, resource: R, live: bool, access: Access) -> io::Result<Path> {
+    /// As [`Server::attach_live`], and a client may also map the path to read
+    /// a `T` from memory, with no message: `mmap` with `PROT_READ`,
+    /// `MAP_SHARED`, offset 0 and at most [`mapped::PAGE`] bytes gives the
+    /// path's page, whose format [`crate::mapped`] describes. The returned
+    /// [`Writer`] stores a `T` there, from any thread; readers see it at once.
+    /// A mapping to write or execute is refused with EACCES, and one past the
+    /// page with ENXIO; a private mapping is the client's own copy.
+    ///
+    /// Opening the path is checked as for any other, but a mapping, once
+    /// made, stays: it outlives the client's open and the server.
+    pub fn attach_mapped<R: Resource + 'static, T: Record>(&mut self, path: &str, resource: R) -> io::Result<(Path, Writer<T>)> {
+        let access = Access::default_for(resource.writable());
+        self.attach_mapped_with(path, resource, access)
+    }
+
+    /// As [`Server::attach_mapped`], with the mode, owner and group given.
+    pub fn attach_mapped_with<R: Resource + 'static, T: Record>(&mut self, path: &str, resource: R, access: Access) -> io::Result<(Path, Writer<T>)> {
+        let (fd, base) = shared_page()?;
+        match self.attach_node(path, resource, true, access, fd) {
+            // SAFETY: the page is PAGE writable bytes, page-aligned, never
+            // unmapped, and this is its one writer
+            Ok(live) => Ok((live, unsafe { Writer::new(base) })),
+            Err(e) => {
+                unsafe {
+                    sys::munmap(base.as_ptr().cast(), mapped::PAGE);
+                    sys::close(fd);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Attaches the path; `page_fd`, if not -1, is the object its `mmap` maps.
+    fn attach_node<R: Resource + 'static>(&mut self, path: &str, resource: R, live: bool, access: Access, page_fd: c_int) -> io::Result<Path> {
         let cpath = CString::new(path).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         access.check_for(resource.writable())?;
         let mode = access.permissions();
@@ -187,6 +227,7 @@ impl Server {
             generation: 0,
             seen: HashMap::new(),
             snapshots: Snapshots::default(),
+            page_fd,
         };
         let node = Box::into_raw(Box::new(Node { core, resource }));
         unsafe {
@@ -206,6 +247,10 @@ impl Server {
             sys::put(io.cast(), sys::IO_FUNCS_WRITE, write);
             sys::put(io.cast(), sys::IO_FUNCS_CLOSE_OCB, close);
             sys::put(io.cast(), sys::IO_FUNCS_NOTIFY, notify);
+            if page_fd != -1 {
+                let mmap: sys::IoHandler = io_mmap;
+                sys::put(io.cast(), sys::IO_FUNCS_MMAP, mmap);
+            }
             let attr = &raw mut (*node).core.attr;
             sys::iofunc_attr_init_sized(attr, sys::S_IFNAM | mode, null_mut(), null_mut(), size_of::<sys::IofuncAttr>());
             sys::put::<u32>(attr.cast(), sys::IOFUNC_ATTR_UID, access.uid());
@@ -287,6 +332,30 @@ impl Server {
                     return Err(io::Error::last_os_error());
                 }
                 sys::dispatch_handler(ctp);
+            }
+        }
+    }
+}
+
+/// A page of a new shared-memory object with no name, mapped to write, and
+/// the object's descriptor.
+fn shared_page() -> io::Result<(c_int, NonNull<u8>)> {
+    unsafe {
+        let fd = sys::shm_open(sys::SHM_ANON, sys::O_RDWR | sys::O_CREAT, 0o600);
+        if fd == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let base = if sys::ftruncate(fd, mapped::PAGE as i64) == -1 {
+            sys::MAP_FAILED
+        } else {
+            sys::mmap(null_mut(), mapped::PAGE, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_SHARED, fd, 0)
+        };
+        match NonNull::new(base.cast::<u8>()) {
+            Some(base) if base.as_ptr() != sys::MAP_FAILED.cast() => Ok((fd, base)),
+            _ => {
+                let err = io::Error::last_os_error();
+                sys::close(fd);
+                Err(err)
             }
         }
     }
@@ -456,6 +525,50 @@ unsafe extern "C" fn io_notify(ctp: sys::Ctp, msg: *mut c_void, ocb: *mut c_void
         let trig = if ready { sys::NOTIFY_COND_INPUT } else { 0 };
         sys::iofunc_notify(ctp, msg, (&raw mut core.notify).cast(), trig, std::ptr::null(), null_mut())
     })
+}
+
+/// `mmap` of a path from [`Server::attach_mapped`]: the memory manager maps
+/// the path's own page for the client, read-only. A mapping to write or
+/// execute is refused (EACCES), as is one past the page (ENXIO) or from a
+/// memory manager that cannot take a server's object (ENOSYS).
+unsafe extern "C" fn io_mmap(ctp: sys::Ctp, msg: *mut c_void, ocb: *mut c_void) -> c_int {
+    unsafe {
+        let core = core_of(ocb);
+        let page_fd = (*core).page_fd;
+        if page_fd == -1 {
+            return sys::ENXIO;
+        }
+        // the extended reply has room only when the memory manager knows it
+        if sys::get::<i64>(ctp, sys::RESMGR_CONTEXT_INFO_DSTMSGLEN) < sys::IO_MMAP_REPLY_EXT_SIZE as i64 {
+            return sys::ENOSYS;
+        }
+        // the reply overwrites the message, so read it all first
+        let prot = sys::get::<u32>(msg, sys::IO_MMAP_PROT);
+        let required = sys::get::<u32>(msg, sys::IO_MMAP_REQUIRED_PROT);
+        let offset = sys::get::<u64>(msg, sys::IO_MMAP_OFFSET);
+        let len = sys::get::<u64>(msg, sys::IO_MMAP_REQUESTED_LEN);
+        // a memory manager that sets bits outside PROT_MASK says in
+        // required_prot what it must have; prot may ask for more
+        let needs = if prot & !(sys::PROT_MASK as u32) != 0 { required } else { prot };
+        if needs & (sys::PROT_WRITE | sys::PROT_EXEC) as u32 != 0 {
+            return sys::EACCES;
+        }
+        if offset != 0 || len > mapped::PAGE as u64 {
+            return sys::ENXIO;
+        }
+        let flags = sys::IO_MMAP_REPLY_FLAGS_USE_EXTENDED | sys::IO_MMAP_REPLY_FLAGS_SERVER_SHMEM_OBJECT;
+        // the library checks the open against the mapping and sets up the
+        // reply; then it names the page, to be read only
+        let rc = sys::iofunc_mmap_ext(ctp, msg, ocb, core.cast(), flags, null());
+        if rc > 0 {
+            return rc;
+        }
+        sys::put::<u32>(msg, sys::IO_MMAP_REPLY_ALLOWED_PROT, sys::PROT_READ as u32);
+        sys::put::<u64>(msg, sys::IO_MMAP_REPLY_OFFSET, 0);
+        sys::put::<i32>(msg, sys::IO_MMAP_REPLY_FD, page_fd);
+        sys::put::<u32>(msg, sys::IO_MMAP_REPLY_EXT_FLAGS, flags);
+        rc
+    }
 }
 
 /// Forgets the open's snapshot and what it read, drops any arming it left,

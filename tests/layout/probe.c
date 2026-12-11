@@ -10,6 +10,9 @@
 #include <sys/iomsg.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <sys/mman.h>
 #include <devctl.h>
 #include <hw/io-spi.h>
 #include <time.h>
@@ -22,6 +25,7 @@
 #define ALIGN(t)      printf("align %s %zu\n", #t, _Alignof(t))
 #define OFF(t, f)     printf("offset %s.%s %zu\n", #t, #f, offsetof(t, f))
 #define CONST(c)      printf("const %s %lld\n", #c, (long long)(c))
+#define CONSTP(c)     printf("const %s %lld\n", #c, (long long)(intptr_t)(c))
 
 int main(void) {
     SIZE(resmgr_attr_t);          ALIGN(resmgr_attr_t);
@@ -35,6 +39,7 @@ int main(void) {
     OFF(resmgr_io_funcs_t, close_ocb);
     OFF(resmgr_io_funcs_t, notify);
     OFF(resmgr_io_funcs_t, devctl);
+    OFF(resmgr_io_funcs_t, mmap);
 
     SIZE(iofunc_attr_t);          ALIGN(iofunc_attr_t);
     OFF(iofunc_attr_t, nbytes);
@@ -48,6 +53,30 @@ int main(void) {
     OFF(resmgr_context_t, rcvid);
     OFF(resmgr_context_t, status);
     OFF(resmgr_context_t, iov);
+    OFF(resmgr_context_t, info.dstmsglen);
+
+    OFF(struct _io_mmap, prot);
+    OFF(struct _io_mmap, offset);
+    OFF(struct _io_mmap, required_prot);
+    OFF(struct _io_mmap, requested_len);
+    OFF(struct _io_mmap_reply, allowed_prot);
+    OFF(struct _io_mmap_reply, offset);
+    OFF(struct _io_mmap_reply, fd);
+    OFF(struct _io_mmap_reply_ext, extended.flags);
+    SIZE(struct _io_mmap_reply_ext);
+    CONST(_IO_MMAP_REPLY_FLAGS_USE_EXTENDED);
+    CONST(_IO_MMAP_REPLY_FLAGS_SERVER_SHMEM_OBJECT);
+    CONST(PROT_READ);
+    CONST(PROT_WRITE);
+    CONST(PROT_EXEC);
+    CONST(PROT_MASK);
+    CONST(MAP_SHARED);
+    CONSTP(MAP_FAILED);
+    CONST(O_RDWR);
+    CONST(O_CREAT);
+    CONSTP(SHM_ANON);
+    CONST(EACCES);
+    CONST(ENXIO);
 
     SIZE(iov_t);
     OFF(iov_t, iov_base);
@@ -130,6 +159,11 @@ int main(void) {
     OFF(imu_batch_t, records);
     CONST(IMU_BATCH_MAX);
     CONST(DCMD_IMU_BATCH);
+    SIZE(imu_shared_t);
+    OFF(imu_shared_t, size);
+    OFF(imu_shared_t, seq);
+    OFF(imu_shared_t, u);
+    CONST(IMU_SHARED_MAGIC);
 
     SIZE(spi_cfg_t);
     OFF(spi_cfg_t, clock_rate);

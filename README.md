@@ -59,19 +59,27 @@ samples 4000 lost 0 sequence 813..4812 part_hz 2000.0 wall_hz 1969.1 accel_g 1.0
 
 `part_hz` is the rate by the part's own clock, `wall_hz` by the Pi's: over 50,000 samples, this part's clock ran 1.2% slow.
 
+A client that needs only the latest sample can skip the message too. Sampled, the driver also serves its path as shared memory: a client maps `/dev/imu0` read-only and copies the latest sample from it. On the Pi, a mapped read took 13 ns and a `DCMD_IMU_SAMPLE` request 8 µs (medians).
+
+```
+$ ./sensorctl /dev/imu0 mapped-time 3
+reads 1501000 none 0 ns_per_read 13 devctl_us 8 pairs 1501 differ 0 sequence 812..6739
+```
+
 ## Architecture
 
 ![The clients, the driver process and what it reaches](docs/architecture.svg)
 
 ## What it gives a driver
 
-- **No unsafe code in the driver.** The drivers here (`imu`, `sensor`, `hello` and the `counter` example) have none. The unsafe code is where the library calls C: the resource manager in `src/server.rs`, the declarations in `src/sys.rs`, and the devctl calls of `QnxSpi` in `src/spi.rs` and `SensorClient` in `src/client.rs`. The `watch` client also calls `poll` directly.
+- **No unsafe code in the driver.** The drivers here (`imu`, `sensor`, `hello` and the `counter` example) have none. The unsafe code is where the library calls C: the resource manager in `src/server.rs`, the declarations in `src/sys.rs`, and the devctl calls of `QnxSpi` in `src/spi.rs` and `SensorClient` in `src/client.rs`. A mapped path's page is raw memory, read and written in `src/mapped.rs` and mapped by `MappedReader` in `src/client.rs`. The `watch` client also calls `poll` directly.
 - **Reads that don't tear.** Each open file keeps a snapshot, taken when it is read from offset 0. A client reading in small pieces gets one whole reading, never the start of one and the end of the next. Another client opening meanwhile gets its own.
 - **A panic is one failed read, not a dead driver.** A panic inside `content` answers that request with `EIO`, and the server goes on serving.
 - **Writes reach the driver whole, or are refused.** A resource that returns `true` from `writable()` gets each client write as one call to `write(&[u8])`, up to 4 KiB, the way a setting file takes one value. Its error is what the client's `write` returns: `InvalidInput` becomes `EINVAL`, `Unsupported` becomes `ENOSYS`, and an error carrying a QNX code keeps it. A resource that isn't writable refuses every write, root's included. The C library's default would accept the write and drop its data.
 - **Fixed-rate sampling with a deadline record.** `Server::every(period, f)` runs `f` from a QNX monotonic timer. The timer's pulses arrive on the server's own channel, so ticks and client requests take turns on one thread and share state with no lock. Each tick knows how late it ran against the schedule `start + k × period`, so one late tick doesn't shift the rest. A tick a whole period late counts as a missed deadline.
 - **Slow work off the request thread.** `Server::on_wake(f)` returns a `Waker`, which any thread may call to have `f` run on the server's thread between requests. A driver can read its hardware on a thread of its own, hand the results over under a short lock, and wake its clients through the `Waker`; the requests stay on one thread with no lock among themselves. The IMU driver does this, and `pace::run_every` keeps its thread's deadline record. `server::set_thread_priority` puts such a thread above the clients; the IMU's sampler runs at 20 by default (`--sampler-priority`), and its SPI requests inherit that priority in QNX's SPI driver. With four busy loops at the clients' priority of 10, a sampler at 10 missed 114 of 223 ticks and gave a client no sample at all; at 20 it missed none in 1242, and the client got 20,000 samples. At 2 kHz, with SPI at 1 MHz, a client asking back to back waited at most 29 µs in 1.7 million requests; when the SPI reads ran on the server's thread, one request per tick waited, up to 2.8 ms.
 - **Clients wake for new data.** `Server::attach_live` returns a `Path`. Calling `changed()` on it wakes clients waiting in `poll` or `select`, and an open reads as ready only when it hasn't read since. A plain `attach` path is always ready, as a regular file is. Any thread may hold the `Path` and call `changed()`: it takes the lock the C library holds around each request to that path, so it waits at most for the request in progress there. The `ticker` example changes its path from a plain thread 100 times a second, with no pulse.
+- **The latest sample from memory, with no message.** `Server::attach_mapped` serves a live path that a client may also `mmap`, read-only, and returns a `Writer` that stores a record in it from any thread. The record must be plain words with no padding, so only the crate's own records qualify, `ImuSample` today. The driver answers the memory manager's `_IO_MMAP` message with its own shared-memory object (`_IO_MMAP_REPLY_FLAGS_SERVER_SHMEM_OBJECT`), so the client maps the driver's page, not a copy. A sequence lock keeps each copy whole: the writer makes a counter odd, writes, and makes it even, and a reader keeps a copy only if the counter was the same even number before and after. `client::MappedReader` reads it from Rust, and `imu_shared_read` in `include/sensor_devctl.h` from C. The sampled IMU stores each tick's latest sample, the same one `DCMD_IMU_SAMPLE` gives, except that `zero_gyro` and `reset_gyro` reach the page only at the next tick: over 3 s, 1501 pairs of a mapped and a devctl sample with the same number were identical. A writer that stored a record with every word the same, over and over, was read 19 million times from C and 243 million from Rust in other processes, with no torn copy; with the recheck taken out, the C reader got 1.28 million torn copies in 20.8 million. Built with `-O2`, the C reader made 83 million copies, none torn. Mapping and unmapping 60,000 times left the driver's memory as it was. A mapping to write, to execute, past the page or at an offset is refused, and so is one through an open for writing only. The limits: the page holds only the latest record, and it changes no faster than the driver stores it (100 times a second for the IMU). A read retries while a store is in progress and gives up after 100 tries, returning nothing (`None` in Rust, `EAGAIN` in C), which the caller treats as "try again". That is rare at the IMU's rate, but a writer storing back to back keeps the page mid-store nearly all the time: a C reader then got 1050 copies and gave up 2.4 million times. Who may map is checked at open and at `mmap`, but a mapping, once made, can't be taken back; it outlives the open and the driver, whose counter then stops, so a client that cares watches it move. A driver that restarts has a new page, and its clients map again.
 - **A high-priority client is not held up by low-priority ones.** One thread answers every request. QNX receives requests in priority order and raises the server's thread to the priority of a more urgent client as soon as that client sends (message-driven priority inheritance, in the System Architecture guide), so the request in progress finishes ahead of anything below that client. With four busy loops at priority 10 on the Pi's four cores, and two clients at 10 asking for the IMU's largest reply back to back, a client at 30 was answered within 29 µs in 2501 requests; the same client at 10 waited up to 11 ms. What it waits for is the rest of the request in progress, so a driver keeps its requests short and does slow work on a thread of its own, as the IMU does. A slow request would still hold up every client: this crate has no pool of request threads.
 - **A typed interface beside the text file.** `Resource::devctl` answers devctl commands; the C library's generic commands are answered first, and an unknown command reaches the client as `ENOTTY`. The commands are declared twice: in `src/proto.rs` for Rust, and in `include/sensor_devctl.h` for C. The layout check compiles the header on the target, so the two can't drift. `DCMD_IMU_SAMPLE` gives an `imu_sample_t`: temperature in m°C, acceleration in µg, rotation in m°/s and the sample's number. `DCMD_IMU_BATCH` gives the samples after a given number, up to 40, each with its time. `DCMD_SENSOR_STATS` gives the deadline record, and the demonstration sensor has `DCMD_SENSOR_READING` and `DCMD_SENSOR_SET_OFFSET`. `client::SensorClient` and `sensorctl` use them from Rust, and `tests/c/c_client.c` uses them from C.
 - **A crashed driver comes back, and its clients carry on.** On QNX a driver is an ordinary process. Killing it takes down nothing else, and its path goes with it. `supervise -- ./imu …` starts the driver again whenever it ends. `watch --reconnect` notices a dead driver even while waiting in `poll` (a dead server never wakes a poll), reopens the path, and goes on. On the Pi, a `SIGKILL` mid-run left the client without a sample for 115 to 120 ms over seven runs, three on the IMU: the 100 ms restart pause, the first 10 ms sample, and the driver's start. A panic inside one request is smaller still. That write fails with `EIO`, and the same driver goes on serving, with no restart.
@@ -89,7 +97,8 @@ samples 4000 lost 0 sequence 813..4812 part_hz 2000.0 wall_hz 1969.1 accel_g 1.0
 | `src/pace.rs` | a fixed-rate tick's deadline record, and `run_every`, a thread's fixed-rate loop (any host) |
 | `src/history.rs` | the last samples by number, for clients that want every one (any host) |
 | `src/proto.rs` | the drivers' devctl commands and structures (any host) |
-| `src/client.rs` | `SensorClient`, the devctl interface from Rust (QNX) |
+| `src/client.rs` | `SensorClient`, the devctl interface from Rust, and `MappedReader`, a mapped path's record (QNX) |
+| `src/mapped.rs` | a mapped path's page: the record's writer and readers, and their sequence lock (any host) |
 | `include/sensor_devctl.h` | the same commands for C |
 | `src/server.rs` | the resource manager (QNX) |
 | `src/spi.rs` | `SpiBus`, `read_registers`, `SimSpiRegisters` (any host); `QnxSpi` (QNX) |
@@ -98,12 +107,13 @@ samples 4000 lost 0 sequence 813..4812 part_hz 2000.0 wall_hz 1969.1 accel_g 1.0
 | `src/sys.rs` | the C declarations (QNX) |
 | `examples/counter.rs` | the smallest useful driver: a read counter you can set |
 | `examples/ticker.rs` | a live path changed from a plain thread of the driver's own |
+| `examples/mapped.rs` | a mapped path stored over and over, for the torn-read check |
 | `src/bin/hello.rs` | `/dev/hello`, a fixed message |
 | `src/bin/imu.rs` | `/dev/imu0`, the IMU on SPI or simulated |
 | `src/bin/sensor.rs` | `/dev/sensor0`, the demonstration sensor, simulated or on SPI |
 | `src/bin/layout.rs` | prints the declarations for the layout check |
 | `src/bin/watch.rs` | a client that waits in `poll` for each new reading |
-| `src/bin/sensorctl.rs` | an IMU sample, every sample, a reading, stats and offset through devctl |
+| `src/bin/sensorctl.rs` | an IMU sample, every sample, a reading, stats and offset through devctl; the mapped sample |
 | `src/bin/supervise.rs` | starts a driver again whenever it ends |
 | `tests/c/c_client.c` | a C client of the Rust driver |
 | `tests/pi/` | checks run on the target |
@@ -157,7 +167,7 @@ cargo run --target x86_64-unknown-linux-gnu --bin imu -- --sim --print
 
 ## On the target
 
-Copy `target/aarch64-unknown-qnx/release/{hello,sensor,imu,layout,watch,sensorctl,supervise}`, `…/release/examples/{counter,ticker}`, `target/probe`, `target/c_client` and `tests/pi/*.sh` to one folder, then run as root:
+Copy `target/aarch64-unknown-qnx/release/{hello,sensor,imu,layout,watch,sensorctl,supervise}`, `…/release/examples/{counter,ticker,mapped}`, `target/probe`, `target/c_client` and `tests/pi/*.sh` to one folder, then run as root:
 
 ```sh
 ./layout-check.sh    # the Rust declarations match the C headers
@@ -179,9 +189,13 @@ Copy `target/aarch64-unknown-qnx/release/{hello,sensor,imu,layout,watch,sensorct
                      # an unoffered rate refused
 ./priority-check.sh  # the IMU under busy loops and low-priority clients: a client at priority 30
                      # is answered within 1 ms every time, where the same client at 10 is not
+./mmap-check.sh      # mapped paths: no torn copy from C or Rust readers as another user; the IMU's
+                     # mapped sample is about 1 g and matches devctl's; mappings to write, to execute,
+                     # past the page or through a write-only open are refused; a plain path can't be mapped
+                     # (needs qnxuser)
 ```
 
-The four IMU checks need the board wired as above and lying still. On a Raspberry Pi 5 running QNX 8.0, all twelve pass. All 99 declarations match the C headers, the drivers' header and io-spi's included. With the IMU at 100 Hz, `poll` woke for 50 new samples in 488.5 ms, no tick missed a deadline, and `zero_gyro` took the gyroscope's rates, each the mean of 20 samples at rest, from -0.511, -0.051 and -0.162 °/s to -0.005, 0.008 and -0.014; the check also proves the rates were off by more than 0.2 °/s before it. At 100 Hz, `poll` woke for 50 new readings in 487.3 ms, and 65 ticks missed no deadline, and `offset_mC -100000` takes a reading of 20750 m°C to -79250.
+The five IMU checks need the board wired as above and lying still. On a Raspberry Pi 5 running QNX 8.0, all thirteen pass. All 128 declarations match the C headers, the drivers' header and io-spi's included. With the IMU at 100 Hz, `poll` woke for 50 new samples in 488.5 ms, no tick missed a deadline, and `zero_gyro` took the gyroscope's rates, each the mean of 20 samples at rest, from -0.511, -0.051 and -0.162 °/s to -0.005, 0.008 and -0.014; the check also proves the rates were off by more than 0.2 °/s before it. At 100 Hz, `poll` woke for 50 new readings in 487.3 ms, and 65 ticks missed no deadline, and `offset_mC -100000` takes a reading of 20750 m°C to -79250.
 
 ## The demonstration
 

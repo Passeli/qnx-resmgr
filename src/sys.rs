@@ -32,6 +32,7 @@ pub const IO_FUNCS_WRITE: usize = 16; // function pointer
 pub const IO_FUNCS_CLOSE_OCB: usize = 24; // function pointer
 pub const IO_FUNCS_NOTIFY: usize = 40; // function pointer
 pub const IO_FUNCS_DEVCTL: usize = 48; // function pointer
+pub const IO_FUNCS_MMAP: usize = 144; // function pointer
 pub const IO_DEVCTL_DCMD: usize = 4; // int32
 pub const IO_DEVCTL_NBYTES: usize = 8; // uint32
 pub const IO_DEVCTL_HEADER: usize = 16; // sizeof(io_devctl_t): the data follows it
@@ -44,6 +45,19 @@ pub const IOFUNC_ATTR_GID: usize = 76; // gid_t
 pub const IOFUNC_OCB_ATTR: usize = 0; // iofunc_attr_t *
 pub const IOFUNC_OCB_OFFSET: usize = 16; // off_t
 pub const RESMGR_CONTEXT_STATUS: usize = 112; // long
+/// `ctp->info.dstmsglen`: the room the sender left for the reply.
+pub const RESMGR_CONTEXT_INFO_DSTMSGLEN: usize = 56; // ssize64
+/// `struct _io_mmap`, the message the memory manager sends for a client's
+/// `mmap`, and `struct _io_mmap_reply_ext`, its reply in the same buffer.
+pub const IO_MMAP_PROT: usize = 4; // uint32
+pub const IO_MMAP_OFFSET: usize = 8; // uint64
+pub const IO_MMAP_REQUIRED_PROT: usize = 64; // uint32
+pub const IO_MMAP_REQUESTED_LEN: usize = 80; // uint64
+pub const IO_MMAP_REPLY_ALLOWED_PROT: usize = 4; // uint32
+pub const IO_MMAP_REPLY_OFFSET: usize = 8; // uint64
+pub const IO_MMAP_REPLY_FD: usize = 20; // int32
+pub const IO_MMAP_REPLY_EXT_FLAGS: usize = 24; // uint32
+pub const IO_MMAP_REPLY_EXT_SIZE: usize = 184;
 pub const IO_READ_NBYTES: usize = 4; // uint32
 pub const IO_READ_XTYPE: usize = 8; // uint32
 pub const IO_WRITE_NBYTES: usize = 4; // uint32
@@ -74,6 +88,22 @@ pub const MSG_FLAG_SIDE_CHANNEL: c_int = 0x0000_0200;
 pub const CLOCK_MONOTONIC: c_int = 2;
 pub const POLLIN: i16 = 0x0005;
 pub const ENOSYS: c_int = 89;
+pub const EACCES: c_int = 13;
+pub const ENXIO: c_int = 6;
+pub const PROT_READ: c_int = 0x100;
+pub const PROT_WRITE: c_int = 0x200;
+pub const PROT_EXEC: c_int = 0x400;
+pub const PROT_MASK: c_int = 0xf00;
+pub const MAP_SHARED: c_int = 1;
+pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+pub const O_RDWR: c_int = 2;
+pub const O_CREAT: c_int = 0o400;
+/// `shm_open`'s name for an object with no name.
+pub const SHM_ANON: *const c_char = usize::MAX as *const c_char;
+pub const IO_MMAP_REPLY_FLAGS_USE_EXTENDED: u32 = 1 << 0;
+/// The reply names one of the server's shared-memory objects (in its `fd`)
+/// for the client to map.
+pub const IO_MMAP_REPLY_FLAGS_SERVER_SHMEM_OBJECT: u32 = 1 << 7;
 
 /// `resmgr_context_t`, `dispatch_t` and the message unions stay behind raw
 /// pointers: Rust never owns or sizes them.
@@ -243,6 +273,12 @@ unsafe extern "C" {
     /// Locks a path's attribute block, the lock the library holds around each
     /// I/O request to the path. It counts: a thread holding it may take it
     /// again, and must release it as many times. Returns EOK or an errno value.
+    pub fn iofunc_mmap_ext(ctp: Ctp, msg: *mut c_void, ocb: *mut c_void, attr: *mut IofuncAttr, flags: u32, stat: *const c_void) -> c_int;
+    pub fn shm_open(name: *const c_char, oflag: c_int, mode: u32) -> c_int;
+    pub fn ftruncate(fd: c_int, len: i64) -> c_int;
+    pub fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    pub fn close(fd: c_int) -> c_int;
     pub fn iofunc_attr_lock(attr: *mut IofuncAttr) -> c_int;
     pub fn iofunc_attr_unlock(attr: *mut IofuncAttr) -> c_int;
     pub fn pulse_attach(dpp: Dispatch, flags: c_int, code: c_int, func: PulseHandler, handle: *mut c_void) -> c_int;
