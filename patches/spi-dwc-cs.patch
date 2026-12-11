@@ -1,0 +1,57 @@
+spi-dwc: deselect the slave while the transmit FIFO is filled
+
+QNX's DesignWare SPI driver for the Raspberry Pi 5 (spi-dwc, from the Pi 5
+BSP's src/hardware/spi/dwc) leaves the slave selected between transfers and
+fills the FIFO while the controller is already sending. A thread held up for
+longer than one word's time splits the transfer: the FIFO runs dry, chip
+select drops, and the device takes the rest as a new command.
+
+This change clears the slave-enable register, writes a transfer that fits
+the FIFO whole, then selects the slave. Transfers longer than the FIFO are
+still refilled from the driver's thread and can still split.
+
+Measured on a Pi 5 with an ICM-42688 at 8 MHz, 50,000 register reads of 3 to
+48 bytes while other processes started: 123 bad with the shipped driver, 0 in
+each of two runs with this change.
+
+The file changed, xfer.c, is Copyright (c) 2024, BlackBerry Limited, under
+the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+This patch is a modification of it under that licence.
+
+Apply from the BSP's root: patch -p1 < spi-dwc-cs.patch
+
+--- a/src/hardware/spi/dwc/xfer.c
++++ b/src/hardware/spi/dwc/xfer.c
+@@ -178,19 +178,26 @@
+     /* Enable FIFO Interrupts and SPI */
+     dw_device_reset(spi);
+ 
+-    status = dw_spi_select_slave(spi, spi_dev->devinfo.devno);
+-    if (status != EOK) {
+-        spi_slogf(_SLOG_ERROR, "%s: select dev%u failed", __func__, spi_dev->devinfo.devno);
+-        return status;
+-    }
++    /* The controller clocks out the FIFO while a slave is selected, and
++       drops chip select whenever the FIFO runs dry. The slave stays
++       selected from the previous transfer, so a thread held up for more
++       than a word's time while it fills the FIFO splits the transfer.
++       Deselect, fill the FIFO, then select: a transfer that fits the
++       FIFO is written whole and can no longer be split. */
++    dw_write32(spi, DW_SPI_SER, 0);
++
+     /* Prefill transmit FIFO */
+     spi_slogf(_SLOG_DEBUG1, "%s: Starting prefill transmit FIFO", __func__);
+  
+-    const uint32_t len = min(spi->xlen, spi->fifo_len / SPI_FIFO_LEN_DIV); 
++    const uint32_t len = (spi->xlen <= spi->fifo_len) ? spi->xlen : (spi->fifo_len / SPI_FIFO_LEN_DIV);
+     dw_write_fifo(spi, len);
+     spi->tlen += len;
+     const uint32_t thresh = len; 
+ 
++    /* not dw_spi_select_slave(): with the FIFO filled the controller may
++       read as busy */
++    dw_write32(spi, DW_SPI_SER, (1UL << spi_dev->devinfo.devno));
++
+     if (spi->tlen < spi->xlen) {
+         dw_write32(spi, DW_SPI_IMR, DW_SPI_INT_MASK);
+         /* When the number of receive FIFO entries is greater than 
