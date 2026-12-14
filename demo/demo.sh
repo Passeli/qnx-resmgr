@@ -4,8 +4,9 @@
 # with the ICM-42688 IMU on /dev/io-spi/spi0/dev0. Each scene prints a heading,
 # runs its commands visibly, then waits DEMO_PAUSE seconds (3 by default; 0
 # for a dry run). Scene 4 asks for the board to be tilted, and gives
-# DEMO_TILT seconds (5 by default) of samples to do it in. Scene 11 runs four
-# busy loops for a few seconds.
+# DEMO_TILT seconds (5 by default) of samples to do it in. Scene 12 runs four
+# busy loops for a few seconds. Scene 11 maps the IMU as the user qnxuser,
+# who must exist.
 cd "$(dirname "$0")" || exit 2
 [ "$(id -u)" = 0 ] || { echo "run this as root"; exit 2; }
 pause=${DEMO_PAUSE:-3}
@@ -14,6 +15,16 @@ dev=/dev/imu0
 
 scene() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
 show() { printf '\033[2m$ %s\033[0m\n' "$*"; sh -c "$*"; }
+# Writes one word to the device, as `echo` does, and prints the error a
+# refused write gets, without the shell's "sh: line 1: echo: write error:".
+write() {
+    printf '\033[2m$ echo %s > %s\033[0m\n' "$1" "$dev"
+    if err=$(sh -c "echo '$1' > $dev" 2>&1); then
+        echo "written"
+    else
+        echo "the write failed: ${err##*write error: }"
+    fi
+}
 wait_scene() { [ "$pause" = 0 ] || sleep "$pause"; }
 spin=""
 cleanup() {
@@ -58,7 +69,7 @@ scene "7. Calibration by writing to the file: the gyroscope's bias taken off"
 show "cat $dev"
 show "echo zero_gyro > $dev"
 show "sleep 0.7; cat $dev"
-show "echo 'nonsense' > $dev || echo \"refused, exit \$?\""
+write nonsense
 wait_scene
 
 scene "8. Kill the driver mid-run: it comes back, and the client carries on"
@@ -72,7 +83,7 @@ show "grep supervise demo-driver.log"
 wait_scene
 
 scene "9. A panic inside one request fails that request only"
-show "echo panic > $dev || echo \"the write failed, exit \$?\""
+write panic
 show "grep -m1 'panicked' demo-driver.log"
 show "cat $dev"
 show "grep -c 'supervise: started' demo-driver.log"
@@ -89,7 +100,14 @@ show "./sensorctl $dev samples 4000"
 show "./c_client $dev batch"
 wait_scene
 
-scene "11. Four busy loops at the clients' priority: the sampler keeps its schedule"
+scene "11. The latest sample from memory: a client maps the driver's page, no message sent"
+show "on -u qnxuser ./c_client $dev mapped"
+show "on -u qnxuser ./sensorctl $dev mapped"
+show "./sensorctl $dev mapped-time 2"
+show "./c_client $dev refusals"
+wait_scene
+
+scene "12. Four busy loops at the clients' priority: the sampler keeps its schedule"
 printf '\033[2m$ %s\033[0m\n' "for k in 1 2 3 4; do on -p 10 sh -c 'while :; do :; done' & done"
 for k in 1 2 3 4; do
     on -p 10 sh -c 'while :; do :; done' &
@@ -102,7 +120,7 @@ spin=""
 show "cat $dev-stats"
 wait_scene
 
-scene "12. The path goes with the driver"
+scene "13. The path goes with the driver"
 cleanup
 sleep 0.3
-show "ls $dev || echo 'gone'"
+show "ls $dev 2>/dev/null || echo \"$dev is gone\""
