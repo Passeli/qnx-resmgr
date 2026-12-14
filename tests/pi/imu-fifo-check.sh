@@ -3,7 +3,7 @@
 # lying flat and still: the IMU at 2 kHz through its FIFO. A client asking
 # for every sample must get 4000 in order with none lost, at about 2000 a
 # second by the part's clock, each about 1 g; the timer that empties the FIFO
-# 100 times a second, on a thread at priority 20, must miss no deadline, the
+# 100 times a second, on a thread at priority 50, must miss no deadline, the
 # FIFO must never fill and no
 # read of it be refused as misread; the C client must read a batch; and a
 # rate the part does not offer must be refused. Exit 0 only when every check passed.
@@ -23,8 +23,8 @@ n=0; while [ ! -e /dev/imu0 ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done
 sleep 0.3
 
 # the sampler thread runs above the clients' priority of 10
-pidin -p imu | awk '$2 == 2 && $4 == "20r" { found = 1 } END { exit !found }' \
-    && ok "the sampler thread runs at priority 20" || bad "the sampler's priority: $(pidin -p imu | awk '$2 == 2')"
+pidin -p imu | awk '$2 == 2 && $4 == "50r" { found = 1 } END { exit !found }' \
+    && ok "the sampler thread runs at priority 50" || bad "the sampler's priority: $(pidin -p imu | awk '$2 == 2')"
 
 # every sample, through DCMD_IMU_BATCH
 r=$(./sensorctl /dev/imu0 samples 4000)

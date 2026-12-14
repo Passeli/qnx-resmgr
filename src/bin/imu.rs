@@ -23,8 +23,12 @@
 //!   sample from memory, updated each time the timer empties the FIFO. Without
 //!   `--rate-hz`, each read takes a fresh sample.
 //! - `--sampler-priority <n>`: the priority of the thread that empties the
-//!   FIFO, 1 to 254; 20 by default, above the clients' usual 10, so busy
-//!   clients do not hold it up. Its SPI requests run at this priority too.
+//!   FIFO, 1 to 254; 50 by default, above the clients' usual 10, so busy
+//!   clients do not hold it up. Its SPI requests run at this priority too,
+//!   in QNX's SPI driver, so it must also be above the work a client makes
+//!   other servers do: a client started at 30 has the SD card's driver load
+//!   its program at 30, and with the sampler at 20 that held up QNX's SPI
+//!   driver mid-read for up to 336 µs, long enough to split the read.
 //! - `--access <mode>[:<uid>:<gid>]`: the path's mode, owner and group.
 //! - `--fault-injection`: a written `panic` panics inside the request; the
 //!   client's write fails with EIO, and the driver goes on serving. A written
@@ -70,7 +74,7 @@ fn args() -> Args {
         rate: None,
         access: None,
         faults: false,
-        sampler_priority: 20,
+        sampler_priority: 50,
         path: "/dev/imu0".into(),
     };
     let mut it = std::env::args().skip(1);
